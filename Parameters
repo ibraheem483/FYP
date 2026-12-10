@@ -1,0 +1,154 @@
+function cfg = peb_params()
+
+
+%% Random seed
+cfg.rng_seed      = 3;             % fixed seed for reproducible results
+cfg.seed_channels = 1000;          % Fig. 3: channels of realization r use seed 1000 + r
+cfg.seed_starts   = 5000;          % Fig. 3: starts of realization r use seed 5000 + r
+
+%% System
+cfg.Nt = 16;                       % number of transmit antennas
+cfg.Nr = 8;                        % number of receive antennas
+cfg.L  = 20;                       % waveform length
+cfg.U  = 4;                        % number of communication users (Fig. 2)
+cfg.theta0_deg = 10;               % target direction in degrees
+cfg.thetaq_deg = [-40 -20 40 50];  % clutter directions in degrees
+cfg.range_val  = 60;               % target range (normalized units, c = 1)
+cfg.p0         = [0, 0];           % radar position
+
+%% Powers and radar requirement
+cfg.sigma_n2         = 1;          % radar receiver noise power
+cfg.sigma0_2         = 1;          % target reflection power
+cfg.alpha0           = 1.0 + 0i;   % target reflection coefficient in the PEB model
+cfg.clutter_power_dB = 30;         % clutter power at each angle (dB)
+cfg.sigma_z2_comm    = 1e-2;       % communication noise power
+cfg.zeta_dB          = 20;         % required radar-SINR lower bound (dB)
+
+%% Delay and frequency model
+cfg.c_light = 1.0;                 % propagation speed (normalized units)
+cfg.omega_c = 2*pi*1e4;            % carrier (paper value); it cancels in the EFIM,
+                                   % so the PEB does not depend on it
+cfg.delta_f = 5.0;                 % frequency spacing: L*delta_f = 100 << f_c
+
+%% Clutter-aware PEB
+% true : PEB uses R_v(x) = sum_q sigma_q^2 A_q x x^H A_q^H + sigma_n^2 I, (12)-(15)
+% false: noise-only FIM R_v = sigma_n^2 I (Remark 1, previous version)
+cfg.use_clutter_peb    = true;
+cfg.run_peb_grad_check = false;    % finite-difference check of the PEB gradient
+cfg.peb_budget_factor  = 1.08;     % Fig. 2 budget: Gamma = factor * sensing-beam PEB
+
+%% Main-lobe (beam-centering) constraints
+% Nearby angles used to keep the main lobe centred at the target.
+cfg.align_offsets_deg = [-4:0.5:-0.5, -0.25, 0.25, 0.5:0.5:4];
+cfg.align_margin      = 2e-3;
+cfg.align_scale       = 20;
+
+%% Radar-only benchmark (Fig. 2b)
+% 'paper_reference'    : the 25 dB radar-only value reported in the reference paper
+% 'same_model_computed': benchmark computed with this model
+cfg.radar_benchmark_mode         = 'paper_reference';
+cfg.published_radar_reference_dB = 25;
+% Solver used only by 'same_model_computed':
+cfg.radarmin.seed            = 271828;
+cfg.radarmin.n_random_starts = 3;
+cfg.radarmin.max_iter        = 250;
+cfg.radarmin.max_backtrack   = 25;
+cfg.radarmin.armijo_c        = 1e-4;
+cfg.radarmin.grad_tol        = 1e-7;
+cfg.radarmin.rel_tol         = 1e-10;
+
+%% Solver: outer SIPM loop (Algorithm 2)
+% cfg.sipm and cfg.pcg apply to every solve: Fig. 2, Fig. 3 and the extra runs.
+cfg.J_outer       = 30;            % max outer iterations (Fig. 2 and extra runs)
+cfg.tol_feas      = 1e-4;          % feasibility tolerance
+cfg.sigmoid_alpha = 0.5;           % slope alpha of the sigmoid objective f(t)
+cfg.sipm.mu0      = 1e-1;          % initial smoothing parameter mu
+cfg.sipm.mu_min   = 1e-5;          % smallest mu
+cfg.sipm.eps_mu   = 0.5;           % mu reduction factor
+cfg.sipm.rho0     = 1;             % initial penalty weight rho
+cfg.sipm.eps_rho  = 0.5;           % rho is divided by this when infeasible
+cfg.sipm.eta0     = 1e-1;          % initial gradient-norm tolerance eta
+cfg.sipm.eta_min  = 1e-5;          % smallest eta
+cfg.sipm.eps_eta  = 0.5;           % eta reduction factor
+cfg.sipm.d_min    = 1e-6;          % converged when the outer step is below this
+cfg.sipm.t_start_margin  = 1.05;   % start f(t) this factor above the worst user (Fig. 3)
+cfg.max_start_resamples  = 50;     % tries to find a Fig. 2 start above the PEB budget
+
+%% Solver: inner PCG loop and line search (Algorithm 1)
+cfg.pcg.b1             = 1e-4;     % sufficient-decrease constant
+cfg.pcg.b2             = 0.5;      % backtracking factor
+cfg.pcg.sigma1         = 1.5;      % next-step factor after 0 or 1 backtracks
+cfg.pcg.sigma2         = 1.5;      % next-step factor after 3 or more backtracks
+cfg.pcg.max_backtrack  = 10;       % max backtracks per line search
+cfg.pcg.beta_safeguard = true;     % beta = max(beta, 0)
+cfg.pcg.max_iter       = 500;      % max PCG iterations (Fig. 2 and extra runs)
+
+%% Trade-off study (Fig. 3)
+cfg.run_tradeoff_sweep = true;
+cfg.fast_mode          = false;    % true: quick check (~15 min); false: paper run
+cfg.U_sweep            = 8;        % users in the trade-off study
+cfg.use_parallel       = true;     % true: realizations in parfor (needs toolbox)
+cfg.grid_warp          = 1.6;      % >1 places more budgets at the tight end
+cfg.Rreq_fractions     = 0.3;      % power curve: R_req / benchmark rate (green)
+if cfg.fast_mode
+    cfg.n_mc               = 2;    % channel realizations averaged
+    cfg.K_grid             = 8;    % PEB budgets on the common grid
+    cfg.n_free_starts      = 1;    % starts for each PEB-unconstrained design
+    cfg.n_peb_starts       = 4;    % random starts for the PEB-only bound
+    cfg.sweep_J_outer      = 10;   % outer SIPM iterations per solve
+    cfg.sweep_pcg_max_iter = 150;  % inner PCG iterations per outer step
+    cfg.cont_shrink        = 0.93; % range-finding continuation step
+    cfg.cont_max_steps     = 8;    % raised automatically to reach PEB_min
+    cfg.cont_max_fail      = 2;
+else
+    cfg.n_mc               = 100;  % 100 Monte Carlo trials
+    cfg.K_grid             = 12;
+    cfg.n_free_starts      = 1;
+    cfg.n_peb_starts       = 8;
+    cfg.sweep_J_outer      = 12;
+    cfg.sweep_pcg_max_iter = 200;
+    cfg.cont_shrink        = 0.93;
+    cfg.cont_max_steps     = 20;
+    cfg.cont_max_fail      = 2;
+end
+cfg.sweep_min_outer   = 3;         % outer iterations before convergence can be declared
+cfg.cont_floor_factor = 1.02;      % range finding stops at this factor * PEB_min
+cfg.grid_hi_factor    = 1.10;      % largest budget  = factor * PEB without constraint
+cfg.grid_lo_factor    = 0.9;       % smallest budget = factor * PEB without constraint,
+                                   % used only if range finding has no feasible point
+
+% PEB-only lower bound (gradient descent on the PEB alone)
+cfg.pebmin.max_iter      = 400;
+cfg.pebmin.max_backtrack = 30;
+cfg.pebmin.armijo_c      = 1e-4;
+cfg.pebmin.grad_tol      = 1e-12;
+cfg.pebmin.rel_tol       = 1e-8;
+
+%% Checkpointing (Fig. 3)
+cfg.use_checkpoint = true;         % save after every realization; resume if stopped
+cfg.ckpt_file      = 'IEEE_PEB_tradeoff_checkpoint.mat';
+cfg.mc_batch       = 24;           % realizations per parfor batch (saved after each)
+
+%% PEB versus distance (Fig. 4)
+cfg.run_distance_plot     = true;
+cfg.dist_list             = [40 80 120 160 200 240];  % target ranges (same units as range_val)
+cfg.dist_Pt_dB            = [0 3 6 10];   % transmit power P_t = ||x||^2/L
+cfg.dist_power_unit       = 'dB';         % legend unit ('dBm' only if calibrated)
+cfg.dist_pl_exp           = 2;            % |alpha0| = (range_val/d)^pl_exp; 0 = no path loss
+cfg.dist_budget_frac      = 0;            % design used: 0 = tightest budget, 1 = loosest
+cfg.dist_clutter_pathloss = true;         % clutter in target range cell gets same path loss
+
+%% Extra runs for the reviewer (after the Fig. 2 experiment)
+cfg.run_extra_runs    = false;            % v12 numbers are already in Sec. V-B
+cfg.extra_tau0_res_Tc = 0.5;              % residual target delay, in samples T_c
+cfg.extra_tauq_res_Tc = [1 3 5 7];        % residual clutter delays, in samples T_c
+                                          % (one per entry of thetaq_deg)
+cfg.extra_offsets_deg = [-1.6 1.6];       % true-target angle offsets from the prior
+
+%% Figures
+cfg.show_titles       = false;            % IEEE style: titles go in the caption
+cfg.show_band         = true;             % shaded +/-1 std band across realizations
+cfg.show_figures_live = true;             % pop up each figure as soon as it is exported
+cfg.x_axis_mode       = 'absolute';       % 'absolute' (Gamma) or 'normalized'
+cfg.peb_unit_label    = '(norm. units)';  % change to '(m)' for physical units
+end
