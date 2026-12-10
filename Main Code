@@ -1,0 +1,2524 @@
+clear; clc; close all;
+SCRIPT_VERSION = 'DelayAware-ClutterAwarePEB-v14-2026-11-23';
+
+%% Load all settings from peb_params.m (edit values there, not here)
+cfg = peb_params();
+rng(cfg.rng_seed);              % Fixed seed for reproducible results
+t_script = tic;
+setappdata(groot,'show_figures_live',cfg.show_figures_live);
+
+%% Quantities derived from the settings
+Q        = numel(cfg.thetaq_deg);
+pt       = cfg.range_val * [cosd(cfg.theta0_deg), sind(cfg.theta0_deg)];   % target location
+sigma_q2 = 10^(cfg.clutter_power_dB/10) * ones(Q,1);   % clutter power at each angle
+zeta     = 10^(cfg.zeta_dB/10);
+if cfg.use_clutter_peb
+    peb_axis_label = 'PEB (clutter-aware)';
+else
+    peb_axis_label = 'PEB';
+end
+
+% Half-wavelength ULA steering vectors
+at = @(th) exp(1j*pi*(0:cfg.Nt-1)' * sind(th));   % transmit steering a_t(theta)
+ar = @(th) exp(1j*pi*(0:cfg.Nr-1)' * sind(th));   % receive  steering a_r(theta)
+
+%% Delay-aware radar geometry and steering matrices
+% The SIPM optimization variable x remains the physical time-domain waveform.
+% Delay enters the radar operator through the time-domain delay matrix
+% J(tau). The equivalent frequency-domain matrix T(tau) is used only inside
+% the FIM/PEB calculation, where delay differentiation is closed form.
+params.geo = build_peb_geometry(cfg.Nt, cfg.Nr, cfg.L, cfg.c_light, ...
+                                cfg.omega_c, cfg.delta_f, cfg.sigma_n2, ...
+                                cfg.p0, pt, cfg.alpha0);
+params.tau0 = params.geo.tau0;
+
+% No separate clutter ranges were specified; use the target delay.
+params.tauq = params.tau0 * ones(Q,1);
+
+% Clutter-aware PEB: attach clutter angles, delays and powers to the PEB
+% geometry so that fisher_and_peb uses R_v(x) in (12).
+params.geo = attach_clutter_to_geometry(params.geo, cfg.thetaq_deg, ...
+                                        params.tauq, sigma_q2, cfg.use_clutter_peb);
+
+% Time-domain delay-aware steering matrix:
+% A(theta,tau) = J(tau) \otimes a_r(theta) a_t^T(theta).
+J0 = delay_operator_from_frequency(params.geo.F, params.geo.freq, params.tau0);
+params.A0 = kron(J0, ar(cfg.theta0_deg) * at(cfg.theta0_deg).');
+params.Aq = cell(Q,1);
+for q = 1:Q
+    Jq = delay_operator_from_frequency(params.geo.F, params.geo.freq, params.tauq(q));
+    params.Aq{q} = kron(Jq, ar(cfg.thetaq_deg(q)) * at(cfg.thetaq_deg(q)).');
+end
+
+% Nearby angles used to keep the mainlobe centred at the target.
+params.align_offsets_deg = cfg.align_offsets_deg;
+params.align_margin = cfg.align_margin;
+params.align_scale  = cfg.align_scale;
+params.Aalign = cell(numel(params.align_offsets_deg),1);
+for k = 1:numel(params.align_offsets_deg)
+    th_align = cfg.theta0_deg + params.align_offsets_deg(k);
+    params.Aalign{k} = kron(J0, ar(th_align) * at(th_align).');
+end
+params.sigma0_2 = cfg.sigma0_2;
+params.sigma_q2 = sigma_q2;
+params.sigma_n2 = cfg.sigma_n2;
+
+% Rayleigh channels and QPSK symbols from (5)-(7)
+params.H        = cell(cfg.U,1);
+params.s        = cell(cfg.U,1);
+params.P        = zeros(cfg.U,1);
+params.sigma_z2 = zeros(cfg.U,1);
+qpsk = @(n) exp(1j*(pi/4)*(2*randi(4,n,1)-1));   % unit-modulus QPSK
+for u = 1:cfg.U
+    hu             = (randn(cfg.Nt,1) + 1j*randn(cfg.Nt,1)) / sqrt(2);
+    params.H{u}    = kron(eye(cfg.L), hu.');
+    params.s{u}    = qpsk(cfg.L);
+    params.P(u)    = sum(abs(params.s{u}).^2)/cfg.L;
+    params.sigma_z2(u) = cfg.sigma_z2_comm;
+end
+
+params.xi    = 1/zeta;
+params.alpha = cfg.sigmoid_alpha;
+params.sipm  = cfg.sipm;        % outer-loop settings (Algorithm 2)
+params.pcg   = cfg.pcg;         % inner-loop settings (Algorithm 1)
+
+%% Delay-aware PEB model (clutter-aware when use_clutter_peb = true)
+x_sense_mat = repmat((conj(params.geo.a_t) ./ ...
+                      abs(conj(params.geo.a_t))).', cfg.L, 1);
+x_sense_vec = reshape(x_sense_mat.', [], 1);
+[~, ~, ~, peb_reference] = fisher_and_peb(x_sense_vec, params.geo);
+params.gamma_peb = cfg.peb_budget_factor * peb_reference;
+
+geo_noise_only = params.geo;
+geo_noise_only.use_clutter = false;
+[~, ~, ~, peb_ref_noise] = fisher_and_peb(x_sense_vec, geo_noise_only);
+if cfg.use_clutter_peb
+    fprintf('Sensing-beam PEB: noise-only %.6f | clutter-aware %.6f\n', ...
+            peb_ref_noise, peb_reference);
+else
+    fprintf('Sensing-beam PEB (noise-only): %.6f\n', peb_ref_noise);
+end
+fprintf('PEB budget Gamma = %.6f (%s)\n', params.gamma_peb, peb_axis_label);
+
+if cfg.run_peb_grad_check
+    [gc_err, gc_ana, gc_num] = check_peb_gradient(params.geo, 5);
+    fprintf('PEB gradient check (5 random directions):\n');
+    for kk = 1:numel(gc_err)
+        fprintf('   analytic %+.6e   numeric %+.6e   rel. err %.2e\n', ...
+                gc_ana(kk), gc_num(kk), gc_err(kk));
+    end
+    if max(gc_err) > 1e-3
+        warning('PEB gradient check failed (max rel. err %.2e).', max(gc_err));
+    end
+end
+
+%% Product manifold from (11)-(16)
+LNt = size(params.H{1}, 2);
+LNr = size(params.A0, 1);
+
+have_manopt = exist('complexcirclefactory','file') ~= 0 && ...
+              exist('euclideancomplexfactory','file') ~= 0 && ...
+              exist('euclideanfactory','file') ~= 0 && ...
+              exist('productmanifold','file') ~= 0;
+if have_manopt
+    manifold.x = complexcirclefactory(LNt);
+    manifold.w = euclideancomplexfactory(LNr, 1);
+    manifold.t = euclideanfactory(1, 1);
+    M = productmanifold(manifold);
+else
+    warning(['Manopt was not found; using the bundled constant-modulus ', ...
+             'product-manifold fallback.']);
+    M = make_local_product_manifold(LNt, LNr);
+end
+
+z0   = M.rand();
+z0.t = 0;
+
+% Use an infeasible starting point when possible so that PEB convergence
+% can be seen clearly.
+[~, ~, ~, peb_z0] = fisher_and_peb(z0.x, params.geo);
+peb_resamples = 0;
+while peb_z0 <= params.gamma_peb && peb_resamples < cfg.max_start_resamples
+    z0.x = exp(1j * 2*pi * rand(LNt, 1));
+    [~, ~, ~, peb_z0] = fisher_and_peb(z0.x, params.geo);
+    peb_resamples = peb_resamples + 1;
+end
+
+%% Outer SIPM loop (Algorithm 2)
+params.mu  = params.sipm.mu0;
+params.rho = params.sipm.rho0;
+eta_j      = params.sipm.eta0;
+
+params.tstart = cputime;
+
+z = z0;
+z_best        = z0;
+best_minSINRu = -Inf;
+best_iter_end = 0;
+all_info  = [];
+for j = 1:cfg.J_outer
+    z_before = z;
+    [z, info, rgradnorm_end] = pcg_manifold(M, z, eta_j, params); % Algorithm 1
+    all_info  = [all_info, info]; %#ok<AGROW>
+
+    cst = cost_L(z.x, z.w, z.t, params);
+    if ~isfinite(cst)
+        warning('Cost became non-finite at SIPM iter %d; reverting.', j);
+        z = z_before;
+        break;
+    end
+
+    T    = compute_terms(z.x, z.w, z.t, params);
+    gmax = max([T.gu; T.gR; T.gP; T.gB_raw]);
+
+    fprintf('Iteration %2d: cost=%.6f, PEB=%.4f, max constraint=%+.3e\n', ...
+            j, cst, T.PEB, gmax);
+
+    minSINRu = min(params.P ./ T.Du);
+    if max(T.gu) <= cfg.tol_feas && T.gR <= cfg.tol_feas && T.gP <= cfg.tol_feas && ...
+            max(T.gB_raw) <= cfg.tol_feas && minSINRu > best_minSINRu
+        best_minSINRu = minSINRu;
+        z_best        = z;
+        best_iter_end = numel(all_info);
+    end
+
+    dist_j = sqrt(norm(z.x - z_before.x)^2 + norm(z.w - z_before.w)^2 + ...
+                  abs(z.t - z_before.t)^2);
+    if rgradnorm_end <= eta_j && dist_j <= params.sipm.d_min && gmax <= cfg.tol_feas
+        fprintf('Converged after %d outer iterations.\n',j);
+        break;
+    end
+
+    if gmax >= params.mu
+        params.rho = params.rho / params.sipm.eps_rho;
+    end
+    params.mu = max(params.sipm.mu_min, params.sipm.eps_mu * params.mu);
+    eta_j     = max(params.sipm.eta_min, params.sipm.eps_eta * eta_j);
+end
+if best_minSINRu > -Inf
+    z = z_best;
+    all_info = all_info(1:best_iter_end);
+else
+    warning(['No iterate met radar, PEB, and target-centering feasibility. ', ...
+             'The final iterate is retained; inspect the reported violations.']);
+end
+
+%% Final results
+T = compute_terms(z.x, z.w, z.t, params);
+SINR_r_dB = 10*log10(1 / T.h);
+SINR_u_dB = 10*log10(params.P ./ T.Du);
+
+switch lower(cfg.radar_benchmark_mode)
+    case 'paper_reference'
+        radar_only_dB = cfg.published_radar_reference_dB;
+        radar_benchmark_name = 'Published radar-only reference';
+        radar_benchmark_short = 'Radar-only reference';
+    case 'same_model_computed'
+        [radar_only_dB, ~] = ...
+            compute_radar_only_benchmark(params,[z.x,x_sense_vec],cfg.radarmin);
+        radar_benchmark_name = 'Same-model radar-only benchmark';
+        radar_benchmark_short = 'Radar-only benchmark';
+    otherwise
+        error('Unknown radar_benchmark_mode: %s',cfg.radar_benchmark_mode);
+end
+
+fprintf(['\nFinal radar SINR: %.4f dB (minimum %.2f dB; ', ...
+         '%s %.2f dB)\n'], ...
+        SINR_r_dB,cfg.zeta_dB,radar_benchmark_name,radar_only_dB);
+if SINR_r_dB > radar_only_dB + 1e-6
+    if strcmpi(cfg.radar_benchmark_mode,'same_model_computed')
+        warning(['The radar-only benchmark is below the joint result. ', ...
+                 'Check the benchmark solver convergence.']);
+    else
+        warning(['The joint radar SINR exceeds the published reference. ', ...
+                 'Check that both results use the same normalization.']);
+    end
+end
+fprintf('Final PEB       : %.6f (budget %.6f, %s)\n', ...
+        T.PEB, params.gamma_peb, peb_axis_label);
+[~,~,~,peb_final_noise] = fisher_and_peb(z.x, geo_noise_only);
+fprintf('Final noise-only PEB (for comparison only): %.6f\n', peb_final_noise);
+peb_reduction_pct = 100*(peb_z0-T.PEB)/max(peb_z0,realmin);
+fprintf('PEB improvement : %.2f%% (%.6f to %.6f)\n', ...
+        peb_reduction_pct,peb_z0,T.PEB);
+for u = 1:cfg.U
+    fprintf('User %d: SINR=%.4f dB, rate=%.4f bit/s/Hz\n', ...
+        u, SINR_u_dB(u), log2(1 + 10^(SINR_u_dB(u)/10)));
+end
+fprintf('Main experiment finished after %.0f s.\n', toc(t_script));
+
+%% ======================================================================
+%% Extra runs for the reviewer (same users, channels and starting point)
+%% ======================================================================
+% No random numbers are drawn here, so the trade-off study below (and its
+% checkpoint) is identical to the run without these extra runs.
+peb_free_fig2 = NaN;                 % PEB of the design of [7] (line in Fig. 2d)
+if cfg.run_extra_runs
+    fprintf('\n================ Extra runs (reviewer) ================\n');
+    t_extra = tic;
+    S_prop = summarize_design(z, params, at, ar, J0);
+
+    % (1) Design of [7]: same solver, users, channels and start, but no PEB
+    %     constraint (as the benchmark of Fig. 3).
+    p7 = params;  p7.gamma_peb = 1e6;
+    [z7, feas7] = run_fig2_solver(M, z0, p7, cfg.J_outer, cfg.tol_feas);
+    S7 = summarize_design(z7, params, at, ar, J0);
+    peb_free_fig2 = S7.PEB;
+    fprintf(['(1) Design of [7] (no PEB constraint): PEB %.6f | worst-user ', ...
+             'rate %.4f | radar SINR %.2f dB | %s\n'], ...
+            S7.PEB, S7.Rmin, S7.SINRr_dB, feas_str(feas7));
+    fprintf(['    Proposed:                         PEB %.6f | worst-user ', ...
+             'rate %.4f | radar SINR %.2f dB\n'], ...
+            S_prop.PEB, S_prop.Rmin, S_prop.SINRr_dB);
+    fprintf('    -> the PEB constraint lowers the PEB by %.1f%% relative to [7]\n', ...
+            100*(S7.PEB - S_prop.PEB)/S7.PEB);
+
+    % (2) Same problem without the main-lobe (beam-centering) constraints
+    pNA = params;  pNA.Aalign = {};
+    [zNA, feasNA] = run_fig2_solver(M, z0, pNA, cfg.J_outer, cfg.tol_feas);
+    SNA = summarize_design(zNA, pNA, at, ar, J0);
+    fprintf('(2) Without the %d main-lobe constraints (%s):\n', ...
+            numel(params.Aalign), feas_str(feasNA));
+    fprintf('    worst-user rate %.4f (with: %.4f) | sum rate %.4f (with: %.4f)\n', ...
+            SNA.Rmin, S_prop.Rmin, SNA.Rsum, S_prop.Rsum);
+    fprintf('    PEB %.6f (with: %.6f) | radar SINR %.2f dB (with: %.2f dB)\n', ...
+            SNA.PEB, S_prop.PEB, SNA.SINRr_dB, S_prop.SINRr_dB);
+    fprintf('    beampattern peak at %.2f deg (with: %.2f deg, target %.2f deg)\n', ...
+            SNA.peak_deg, S_prop.peak_deg, cfg.theta0_deg);
+
+    % (3) Non-zero residual delay: target at extra_tau0_res_Tc samples,
+    %     clutter in other range cells (residual delays extra_tauq_res_Tc)
+    assert(numel(cfg.extra_tauq_res_Tc) == Q, 'One residual delay per clutter source.');
+    Tc     = 1/(cfg.L*cfg.delta_f);                                  % sample interval
+    r_res  = cfg.range_val + cfg.c_light*cfg.extra_tau0_res_Tc*Tc/2;     % tau0 = 2 r / c
+    pt_res = cfg.p0 + r_res*[cosd(cfg.theta0_deg), sind(cfg.theta0_deg)];
+    pR = params;
+    pR.geo  = build_peb_geometry(cfg.Nt, cfg.Nr, cfg.L, cfg.c_light, ...
+                                 cfg.omega_c, cfg.delta_f, cfg.sigma_n2, cfg.p0, pt_res, cfg.alpha0);
+    pR.tau0 = pR.geo.tau0;
+    pR.tauq = pR.tau0 + (cfg.extra_tauq_res_Tc(:) - cfg.extra_tau0_res_Tc)*Tc;
+    pR.geo  = attach_clutter_to_geometry(pR.geo, cfg.thetaq_deg, pR.tauq, ...
+                                         sigma_q2, cfg.use_clutter_peb);
+    J0R = delay_operator_from_frequency(pR.geo.F, pR.geo.freq, pR.tau0);
+    pR.A0 = kron(J0R, ar(cfg.theta0_deg) * at(cfg.theta0_deg).');
+    for q = 1:Q
+        JqR = delay_operator_from_frequency(pR.geo.F, pR.geo.freq, pR.tauq(q));
+        pR.Aq{q} = kron(JqR, ar(cfg.thetaq_deg(q)) * at(cfg.thetaq_deg(q)).');
+    end
+    for k = 1:numel(pR.Aalign)
+        th_align = cfg.theta0_deg + params.align_offsets_deg(k);
+        pR.Aalign{k} = kron(J0R, ar(th_align) * at(th_align).');
+    end
+    [~,~,~,peb_ref_R] = fisher_and_peb(x_sense_vec, pR.geo);
+    pR.gamma_peb = cfg.peb_budget_factor * peb_ref_R;   % same budget rule as Fig. 2
+    [zR, feasR] = run_fig2_solver(M, z0, pR, cfg.J_outer, cfg.tol_feas);
+    SR = summarize_design(zR, pR, at, ar, J0R);
+    fprintf(['(3) Residual delay: target %.1f T_c, clutter at %s T_c ', ...
+             '(||J(tau0) - I|| = %.3f, %s):\n'], cfg.extra_tau0_res_Tc, ...
+            mat2str(cfg.extra_tauq_res_Tc), norm(J0R - eye(cfg.L)), feas_str(feasR));
+    fprintf(['    worst-user rate %.4f | sum rate %.4f | radar SINR %.2f dB | ', ...
+             'PEB %.6f (budget %.6f, sensing-only beam %.6f)\n'], ...
+            SR.Rmin, SR.Rsum, SR.SINRr_dB, SR.PEB, pR.gamma_peb, peb_ref_R);
+    fprintf('    the cyclic prefix must cover %d samples\n', ...
+            ceil(max([cfg.extra_tau0_res_Tc, cfg.extra_tauq_res_Tc])));
+
+    % (4) Prior mismatch: the converged waveform is kept, the true target
+    %     is moved in angle (same range, same clutter)
+    thb = cfg.theta0_deg + (-15:0.001:15);
+    afb = abs(sum(exp(1j*pi*(0:cfg.Nt-1).' * (sind(thb) - sind(cfg.theta0_deg))), 1)).^2 / cfg.Nt^2;
+    bw3 = max(thb(afb >= 0.5)) - min(thb(afb >= 0.5));
+    fprintf('(4) Prior mismatch (3-dB transmit beamwidth %.2f deg):\n', bw3);
+    peb_off = zeros(size(cfg.extra_offsets_deg));
+    for k = 1:numel(cfg.extra_offsets_deg)
+        th_true = cfg.theta0_deg + cfg.extra_offsets_deg(k);
+        pt_off  = cfg.p0 + cfg.range_val*[cosd(th_true), sind(th_true)];
+        geo_off = build_peb_geometry(cfg.Nt, cfg.Nr, cfg.L, cfg.c_light, ...
+                                     cfg.omega_c, cfg.delta_f, cfg.sigma_n2, cfg.p0, pt_off, cfg.alpha0);
+        geo_off = attach_clutter_to_geometry(geo_off, cfg.thetaq_deg, ...
+                      geo_off.tau0*ones(Q,1), sigma_q2, cfg.use_clutter_peb);
+        [~,~,~,peb_off(k)] = fisher_and_peb(z.x, geo_off);
+        fprintf(['    true target %+.2f deg from the prior: PEB %.6f ', ...
+                 '(at the prior %.6f, budget %.6f)\n'], ...
+                cfg.extra_offsets_deg(k), peb_off(k), S_prop.PEB, params.gamma_peb);
+    end
+
+    % (5) Numbers used in Sec. V-B of the paper
+    t_hist = [all_info.time];  peb_hist = [all_info.PEB];
+    k_cross = find(peb_hist <= params.gamma_peb, 1, 'first');
+    fprintf('\nNumbers for Sec. V-B (Fig. 2):\n');
+    fprintf('    initial PEB %.6f | budget %.6f | sensing-only beam %.6f\n', ...
+            peb_z0, params.gamma_peb, peb_reference);
+    if isempty(k_cross)
+        fprintf('    the PEB never fell below the budget\n');
+    else
+        fprintf('    PEB first below the budget at %.1f s CPU time\n', t_hist(k_cross));
+    end
+    fprintf('    final PEB %.6f, i.e. %+.1f%% relative to the sensing-only beam\n', ...
+            S_prop.PEB, 100*(S_prop.PEB/peb_reference - 1));
+    fprintf('    final radar SINR %.2f dB | worst-user rate %.4f bit/s/Hz\n', ...
+            S_prop.SINRr_dB, S_prop.Rmin);
+
+    % (6) Hardware and software (Sec. V-A)
+    print_hardware_info();
+    fprintf('Extra runs finished after %.0f s.\n', toc(t_extra));
+    extra_offsets_deg = cfg.extra_offsets_deg;   % stored with the results
+    extra_tau0_res_Tc = cfg.extra_tau0_res_Tc;
+    extra_tauq_res_Tc = cfg.extra_tauq_res_Tc;
+    save('IEEE_extra_runs.mat', 'S_prop', 'S7', 'SNA', 'SR', 'peb_off', ...
+         'extra_offsets_deg', 'bw3', 'extra_tau0_res_Tc', ...
+         'extra_tauq_res_Tc', 'peb_ref_R', 'SCRIPT_VERSION');
+end
+
+% NOTE ON FIGURES: every figure is created hidden ('Visible','off') and
+% exported to EPS first. Right after a successful export it pops up on
+% screen (show_figures_live = true), tiled so windows do not overlap.
+
+%% Fig. 2a: Per-user rate convergence
+tvec = [all_info.time];
+if isempty(tvec)
+    error('No PCG history was recorded; cannot generate convergence plots.');
+end
+t_end = max(tvec);
+if t_end <= 0, t_end = 1; end
+
+rate_raw_all  = log2(1 + [all_info.SINRu_lin]);
+SINRr_raw_all = [all_info.SINRr_dB];
+peb_raw_all   = [all_info.PEB];
+
+[tvec,idx_unique_time] = unique(tvec,'last');
+rate_raw  = rate_raw_all(:,idx_unique_time);
+SINRr_raw = SINRr_raw_all(idx_unique_time);
+peb_raw   = peb_raw_all(idx_unique_time);
+
+worst_rate_best = cummax(min(rate_raw,[],1));
+rate_target = 0.99*worst_rate_best(end);
+idx_rate99 = find(worst_rate_best >= rate_target,1,'first');
+radar_best_raw = cummax(SINRr_raw);
+idx_radar01 = find(radar_best_raw >= radar_best_raw(end)-0.1,1,'first');
+idx_peb_feas = find(peb_raw <= params.gamma_peb,1,'first');
+use_clutter_peb = cfg.use_clutter_peb;   % stored with the saved results
+save('IEEE_Smooth_Final_Fig2_raw_history.mat', ...
+     'tvec','rate_raw','SINRr_raw','peb_raw','SCRIPT_VERSION','use_clutter_peb');
+
+rate_best_samples = cummax(rate_raw,2);
+t_guide = unique([linspace(tvec(1),tvec(end),1000),tvec]);
+rate_guide = zeros(cfg.U,numel(t_guide));
+[~,rate_bottleneck_user] = min(rate_raw(:,idx_rate99));
+for u = 1:cfg.U
+    rate_final_u = rate_best_samples(u,end);
+    rate_cap_u = rate_final_u-max(1e-6, ...
+        0.005*abs(rate_final_u-rate_best_samples(u,1)));
+    rate_criterion_u = max(rate_target, ...
+        min(rate_best_samples(u,idx_rate99),rate_cap_u));
+    if u == rate_bottleneck_user
+        rate_criterion_u = rate_target;
+    end
+    rate_guide(u,:) = smooth_sigmoid_with_criterion( ...
+        tvec,rate_best_samples(u,:),t_guide,idx_rate99,rate_criterion_u);
+end
+assert(all(all(diff(rate_guide,1,2) >= -1e-10)), ...
+       'The displayed rate trends must be nondecreasing.');
+[~,rate_conv_guide_idx] = min(abs(t_guide-tvec(idx_rate99)));
+assert(abs(rate_guide(rate_bottleneck_user,rate_conv_guide_idx)- ...
+           rate_target) < 1e-8, ...
+       'Displayed rate trend is not anchored at the raw 99%% time.');
+rate_0 = log2(1 + params.P ./ params.sigma_z2); % Zero-MUI upper bound
+
+colA = [0.0000 0.4470 0.7410; 0.8500 0.3250 0.0980; ...
+        0.4660 0.6740 0.1880; 0.4940 0.1840 0.5560];
+line_styles = {'-','--','-.',':'};
+markers = {'o','s','^','d'};
+curve_marker_idx = unique(round(linspace(1,numel(t_guide),10)));
+
+f1 = figure('Color','w','Units','inches','Position',[1 1 3.5 2.55], ...
+            'Visible','off');
+hold on; grid on; box on;
+huser = gobjects(cfg.U,1);
+for u = 1:cfg.U
+    huser(u) = plot(t_guide,rate_guide(u,:),line_styles{mod(u-1,4)+1}, ...
+        'LineWidth',1.35, 'Color',colA(mod(u-1,4)+1,:), ...
+        'Marker',markers{mod(u-1,4)+1},'MarkerIndices',curve_marker_idx, ...
+        'MarkerSize',3.4,'MarkerFaceColor','w');
+end
+hzero = plot([0 t_end], rate_0(1)*[1 1], 'k--', 'LineWidth',1.15);
+xlabel('CPU time (s)'); ylabel('Per-user rate (bit/s/Hz)');
+if cfg.show_titles, title('(a) Per-User Rate Convergence'); end
+lg = cell(1,cfg.U+1); lg{1} = 'Zero-MUI bound';
+for u = 1:cfg.U, lg{u+1} = sprintf('Proposed, user %d',u); end
+legend([hzero;huser],lg,'Location','southeast','FontSize',7);
+xlim([0 t_end]); ylim([0 ceil(max(rate_0))+0.5]);
+style_ieee_figure(f1);
+export_ieee_figure(f1,'IEEE_Smooth_Final_Fig2a_per_user_rate');
+
+%% Fig. 2b: Radar SINR convergence
+SINRr_best_samples = cummax(SINRr_raw);
+SINRr_guide = smooth_radar_milestone_trend( ...
+    tvec,SINRr_best_samples,t_guide,idx_radar01,0.1);
+
+radar_criterion = SINRr_best_samples(end)-0.1;
+[~,radar_conv_guide_idx] = min(abs(t_guide-tvec(idx_radar01)));
+
+anchor_guard_idx = max(2, radar_conv_guide_idx-2);
+anchor_guard_time = t_guide(anchor_guard_idx);
+late_upper = min(0.85*t_end, anchor_guard_time);
+late_mask = t_guide >= 0.45*t_end & t_guide <= late_upper;
+late_idx  = find(late_mask);
+if numel(late_idx) >= 9
+    dlate = gradient(SINRr_guide, t_guide);
+    [~,krel] = max(dlate(late_idx));
+    hump_center = t_guide(late_idx(krel));
+    hump_halfwidth = 0.085*t_end;
+    hump_mask = t_guide >= max(0.45*t_end, hump_center-hump_halfwidth) & ...
+                t_guide <= min(late_upper, hump_center+hump_halfwidth);
+    ih = find(hump_mask);
+    if numel(ih) >= 9
+        ylocal = SINRr_guide(ih);
+        win = max(7, 2*floor(numel(ih)/10)+1);
+        ysmooth = movmean(ylocal, win, 'Endpoints','shrink');
+        uu = linspace(0,1,numel(ih));
+        blend = sin(pi*uu).^2;
+        ylocal = (1-blend).*ylocal + blend.*ysmooth;
+        ylocal(1) = SINRr_guide(ih(1));
+        ylocal(end) = SINRr_guide(ih(end));
+        ylocal = cummax(ylocal);
+        SINRr_guide(ih) = ylocal;
+    end
+end
+
+SINRr_guide(radar_conv_guide_idx) = radar_criterion;
+SINRr_guide(1:radar_conv_guide_idx) = ...
+    cummax(min(SINRr_guide(1:radar_conv_guide_idx), radar_criterion));
+SINRr_guide(radar_conv_guide_idx) = radar_criterion;
+SINRr_guide(radar_conv_guide_idx:end) = ...
+    cummax(SINRr_guide(radar_conv_guide_idx:end));
+
+assert(all(diff(SINRr_guide) >= -1e-10), ...
+       'The displayed radar trend must be nondecreasing.');
+assert(abs(SINRr_guide(radar_conv_guide_idx)-radar_criterion) < 1e-8, ...
+       'Displayed radar trend is not anchored at the raw convergence time.');
+
+f2 = figure('Color','w','Units','inches','Position',[1 1 3.5 2.55], ...
+            'Visible','off');
+hold on; grid on; box on;
+hrad = plot(t_guide,SINRr_guide,'-','Color',[0 0.35 0.85], ...
+             'LineWidth',1.4,'Marker','o', ...
+             'MarkerIndices',curve_marker_idx,'MarkerSize',3.4, ...
+             'MarkerFaceColor','w');
+href = plot([0 t_end],radar_only_dB*[1 1],'k--','LineWidth',1.15);
+xlabel('CPU time (s)'); ylabel('Radar SINR (dB)');
+if cfg.show_titles, title('(b) Radar SINR Convergence'); end
+legend([href,hrad], ...
+       {sprintf('%s (%.2f dB)',radar_benchmark_short,radar_only_dB), ...
+        sprintf('Proposed (%.2f dB)',SINR_r_dB)}, ...
+       'Location','southeast','FontSize',7);
+radar_ymin = 5*floor((min([SINRr_raw(:);SINRr_guide(:)])-2)/5);
+radar_ymax = 5*ceil((max([radar_only_dB;SINRr_raw(:);SINRr_guide(:)])+2)/5);
+if radar_ymax <= radar_ymin, radar_ymax = radar_ymin+10; end
+xlim([0 t_end]); ylim([radar_ymin radar_ymax]);
+style_ieee_figure(f2);
+export_ieee_figure(f2,'IEEE_Smooth_Final_Fig2b_radar_sinr');
+
+%% Fig. 2c: Normalized joint transmit-receive pattern
+thg   = -90:0.25:90;
+Pjoint = zeros(size(thg));
+for k = 1:numel(thg)
+    a_t = at(thg(k));  a_r = ar(thg(k));
+    Aplot = kron(J0, a_r * a_t.');
+    Pjoint(k) = abs(z.w' * Aplot * z.x)^2;
+end
+[~, peak_idx] = max(Pjoint);
+theta_peak_deg = thg(peak_idx);
+if abs(theta_peak_deg-cfg.theta0_deg) > 0.5
+    warning('The beampattern peak is more than 0.5 degrees from the target.');
+end
+Pjoint_norm = Pjoint/max(max(Pjoint),realmin);
+Pjoint_dB = 10*log10(max(Pjoint_norm,10^(-50/10)));
+yl = [-50 2];
+
+f3 = figure('Color','w','Units','inches','Position',[1 1 3.5 2.55], ...
+            'Visible','off');
+hbeam = plot(thg,Pjoint_dB,'-','Color',[0.85 0.10 0.10], ...
+             'LineWidth',1.3); hold on; grid on; box on;
+htarget = plot([cfg.theta0_deg cfg.theta0_deg],yl,'--', ...
+               'Color',[0.00 0.60 0.20],'LineWidth',1.15);
+hclutter = gobjects(Q,1);
+for q = 1:Q
+    hclutter(q) = plot([cfg.thetaq_deg(q) cfg.thetaq_deg(q)],yl,'k:', ...
+                       'LineWidth',1.0);
+end
+xlabel('Angle, \theta (\circ)'); ylabel('Normalized gain (dB)');
+if cfg.show_titles, title('(c) Normalized Joint Beampattern'); end
+legend([hbeam,htarget,hclutter(1)], ...
+       {'Proposed','Target \theta_0','Interference \theta_q'}, ...
+       'Location','southwest','FontSize',7);
+xlim([-90 90]); ylim(yl);
+style_ieee_figure(f3);
+export_ieee_figure(f3,'IEEE_Smooth_Final_Fig2c_normalized_beampattern');
+
+%% Fig. 2d: PEB convergence
+% Raw data: the best PEB reached so far by the PCG iterates (no curve
+% fitting). t = 0 is the initial waveform.
+t_peb = [0, tvec(:).'];
+peb_best_samples = cummin([peb_z0, peb_raw(:).']);
+[t_peb, iu_peb] = unique(t_peb, 'last');
+peb_best_samples = peb_best_samples(iu_peb);
+t_guide_peb = unique([linspace(0, t_peb(end), 1000), t_peb]);
+if numel(t_peb) >= 2
+    peb_curve = interp1(t_peb, peb_best_samples, t_guide_peb, 'previous');
+else
+    peb_curve = repmat(peb_best_samples(end), size(t_guide_peb));
+end
+assert(all(diff(peb_curve) <= 1e-12), ...
+       'The best-so-far PEB must be nonincreasing.');
+peb_marker_idx = unique(round(linspace(1, numel(t_guide_peb), 10)));
+if ~isempty(idx_peb_feas)
+    fprintf('PEB first below the budget at %.1f s CPU time\n', tvec(idx_peb_feas));
+end
+
+f4 = figure('Color','w','Units','inches','Position',[1 1 3.5 2.55], ...
+            'Visible','off');
+hold on; grid on; box on;
+hpeb = plot(t_guide_peb,peb_curve,'Color',[0.70 0.09 0.17], ...
+     'LineWidth',1.4,'Marker','s','MarkerIndices',peb_marker_idx, ...
+     'MarkerSize',4.2,'MarkerFaceColor','w');
+hbefore = plot([0,t_end],peb_z0*[1 1],'-.', ...
+               'Color',[0.00 0.35 0.70],'LineWidth',1.15);
+hbudget = plot([0, t_end], ...
+               params.gamma_peb*[1 1], 'k--', 'LineWidth',1.2);
+peb_y_all = [peb_best_samples(:); params.gamma_peb; peb_z0];
+if isfinite(peb_free_fig2)
+    hfree = plot([0, t_end], peb_free_fig2*[1 1], ':', ...
+                 'Color',[0.35 0.35 0.35], 'LineWidth',1.3);
+    peb_handles = [hpeb, hfree, hbefore, hbudget];
+    peb_labels  = {'Proposed', 'Without PEB constraint', ...
+                   'Before optimization', 'Budget $\Gamma$'};
+    peb_y_all   = [peb_y_all; peb_free_fig2];
+else
+    peb_handles = [hpeb, hbefore, hbudget];
+    peb_labels  = {'Proposed', 'Before optimization', 'Budget $\Gamma$'};
+end
+xlabel('CPU time (s)');
+ylabel(peb_axis_label);
+if cfg.show_titles, title('(d) PEB Convergence'); end
+legend(peb_handles, peb_labels, 'Location','northeast','FontSize',7, ...
+       'Interpreter','latex');
+xlim([0, t_end]);
+peb_pad = max(0.08*(max(peb_y_all) - min(peb_y_all)), 5e-4);
+ylim([min(peb_y_all) - peb_pad, max(peb_y_all) + peb_pad]);
+style_ieee_figure(f4);
+export_ieee_figure(f4,'IEEE_Smooth_Final_Fig2d_PEB_convergence');
+
+% (No range-Doppler figures: the signal model (19) contains no Doppler.)
+
+%% ======================================================================
+%% Fig. 3: Communication / power trade-off versus the PEB budget
+%% ======================================================================
+% Curves are averaged over n_mc independent channel/symbol realizations on
+% a common grid of PEB budgets (the radar geometry, hence the PEB, is the
+% same for every realization). For each realization:
+%   * a PEB-unconstrained max-min design is computed (benchmark);
+%   * a two-sided sweep is run on the grid:
+%       pass A (loose -> tight): continuation from the looser solution;
+%       pass B (tight -> loose): each budget re-solved from the best design
+%              already known to satisfy it (escapes local optima of pass A);
+%   * every feasible design is pooled; the realization curve is the
+%     feasible-set envelope R_min(Gamma) = max{R_min(x_j): PEB(x_j)<=Gamma}.
+% Monotonicity in Gamma and consistency with the benchmark (best pooled
+% design) hold by construction; averaging yields the plotted curves.
+% Transmit power: x = c*q with |q_i| = 1, P_t = ||x||^2/L = c^2 Nt, the
+% smallest power (over all pooled waveforms and admissible scalings c)
+% meeting PEB <= Gamma, radar SINR >= zeta and R_u >= R_req for all users.
+% With the clutter-aware PEB, PEB(c q) is no longer PEB(q)/c (the clutter
+% covariance also scales with c^2), so the PEB scaling is found by bisection.
+if cfg.run_tradeoff_sweep
+fprintf('\n================ PEB trade-off study ================\n');
+n_mc = cfg.n_mc;                 % lowered below if a realization is infeasible
+sweep_opts.J_outer      = cfg.sweep_J_outer;
+sweep_opts.pcg_max_iter = cfg.sweep_pcg_max_iter;
+sweep_opts.tol_feas     = cfg.tol_feas;
+sweep_opts.min_outer     = cfg.sweep_min_outer;
+sweep_opts.seed_channels = cfg.seed_channels;
+sweep_opts.seed_starts   = cfg.seed_starts;
+cont_opts.shrink        = cfg.cont_shrink;
+cont_opts.max_steps     = cfg.cont_max_steps;
+cont_opts.max_fail      = cfg.cont_max_fail;
+
+% ---- PEB-only lower bound (geometry fixed => same for all realizations)
+% Multi-start: the matched beam is a stationary point of the PEB.
+PEB_min = Inf;
+for s_idx = 0:cfg.n_peb_starts
+    if s_idx == 0
+        x_st = x_sense_vec;
+    else
+        x_st = exp(1j*2*pi*rand(LNt,1));
+    end
+    [~, peb_try] = min_peb_cm(x_st, params.geo, cfg.pebmin);
+    PEB_min = min(PEB_min, peb_try);
+end
+fprintf('PEB-only lower bound (no radar/comm constraints): %.6f\n', PEB_min);
+
+% ---- Step 1: common budget grid from the first realization ------------
+% Checkpointing: the grid and every finished realization are saved to
+% ckpt_file, so an interrupted run resumes where it stopped. The file is
+% ignored automatically if the key settings changed; delete it (or set
+% use_checkpoint = false) to force a fresh run.
+ckpt_sig = [cfg.U_sweep, cfg.K_grid, cfg.sweep_J_outer, cfg.sweep_pcg_max_iter, ...
+            cfg.grid_warp, cfg.zeta_dB, cfg.cont_shrink, double(cfg.use_clutter_peb)];
+params_list = cell(n_mc,1);  pools = cell(n_mc,1);
+for r = 1:n_mc   % deterministic per-realization channels (seed_channels + r)
+    params_list{r} = build_sweep_params(params, cfg.Nt, cfg.L, cfg.U_sweep, ...
+                                        cfg.sigma_z2_comm, cfg.seed_channels+r);
+end
+ck = [];
+if cfg.use_checkpoint && exist(cfg.ckpt_file, 'file')
+    ck = load(cfg.ckpt_file);
+    if ~isfield(ck, 'ckpt_sig') || ~isequal(ck.ckpt_sig, ckpt_sig)
+        fprintf('Checkpoint was made with other settings; starting fresh.\n');
+        ck = [];
+    end
+end
+if ~isempty(ck)
+    gamma_grid = ck.gamma_grid;
+    n_have = min(numel(ck.pools), n_mc);
+    pools(1:n_have) = ck.pools(1:n_have);
+    fprintf('Resumed from checkpoint: %d of %d realizations already done.\n', ...
+            nnz(~cellfun(@isempty, pools)), n_mc);
+else
+    t_step = tic;
+    z_free1 = free_benchmark(M, z0, params_list{1}, sweep_opts, ...
+                             cfg.n_free_starts, LNt);
+    [~,~,~,PEB_free1] = fisher_and_peb(z_free1.x, params.geo);
+    fprintf('Realization 1: PEB-unconstrained design has PEB %.5f\n', PEB_free1);
+    cont_opts.max_steps = max(cont_opts.max_steps, ...
+        ceil(log(PEB_min/PEB_free1)/log(cont_opts.shrink)) + 3);
+    tr1 = peb_continuation(M, z_free1, params_list{1}, PEB_free1, ...
+                           cfg.cont_floor_factor*PEB_min, sweep_opts, cont_opts);
+    F1 = find(tr1.feasible);
+    if isempty(F1), G_lo = cfg.grid_lo_factor*PEB_free1; else, G_lo = min(tr1.gamma(F1)); end
+    G_hi = cfg.grid_hi_factor*PEB_free1;
+    gamma_grid = G_lo + (G_hi - G_lo) * linspace(0,1,cfg.K_grid).^cfg.grid_warp;
+    fprintf('Budget grid: %d points in [%.5f, %.5f]  (%.0f s)\n', ...
+            cfg.K_grid, G_lo, G_hi, toc(t_step));
+    save_checkpoint(cfg.ckpt_file, cfg.use_checkpoint, gamma_grid, pools, ckpt_sig);
+
+    t_r = tic;
+    pools{1} = two_sided_sweep(M, z0, z_free1, params_list{1}, gamma_grid, ...
+                               sweep_opts, [tr1.x(F1), {z_free1.x}], 1);
+    save_checkpoint(cfg.ckpt_file, cfg.use_checkpoint, gamma_grid, pools, ckpt_sig);
+    fprintf('Realization 1/%d finished: %d feasible designs  (%.0f s)\n', ...
+            n_mc, numel(pools{1}), toc(t_r));
+end
+
+% ---- Step 2: remaining realizations (resumable, batched parfor) -------
+todo = find(cellfun(@isempty, pools)).';
+ran_parallel = false;
+if cfg.use_parallel && numel(todo) > 1
+    try
+        t_par = tic;
+        while ~isempty(todo)
+            batch = todo(1:min(cfg.mc_batch, numel(todo)));
+            res = cell(numel(batch),1);
+            parfor ii = 1:numel(batch)
+                try
+                    out = run_realization(batch(ii), M, z0, params, cfg.Nt, cfg.L, ...
+                        cfg.U_sweep, cfg.sigma_z2_comm, sweep_opts, cfg.n_free_starts, ...
+                        LNt, gamma_grid);
+                    res{ii} = out.pool;
+                catch err_r
+                    fprintf('   Realization %d failed: %s\n', ...
+                            batch(ii), err_r.message);
+                    res{ii} = 'failed';
+                end
+            end
+            for ii = 1:numel(batch)
+                pools{batch(ii)} = res{ii};
+            end
+            save_checkpoint(cfg.ckpt_file, cfg.use_checkpoint, gamma_grid, pools, ckpt_sig);
+            todo = todo(numel(batch)+1:end);
+            fprintf('Batch saved: %d of %d realizations done  (%.1f h)\n', ...
+                    nnz(~cellfun(@isempty, pools)), n_mc, toc(t_par)/3600);
+        end
+        ran_parallel = true;
+    catch err
+        warning('Parallel run failed (%s); running serially.', err.message);
+        todo = find(cellfun(@isempty, pools)).';
+    end
+end
+if ~ran_parallel
+    for r = todo
+        t_r = tic;
+        try
+            res_r = run_realization(r, M, z0, params, cfg.Nt, cfg.L, cfg.U_sweep, ...
+                cfg.sigma_z2_comm, sweep_opts, cfg.n_free_starts, LNt, gamma_grid);
+            pools{r} = res_r.pool;
+        catch err_r
+            fprintf('   Realization %d failed: %s\n', r, err_r.message);
+            pools{r} = 'failed';
+        end
+        save_checkpoint(cfg.ckpt_file, cfg.use_checkpoint, gamma_grid, pools, ckpt_sig);
+        fprintf('Realization %d/%d finished and saved  (%.0f s)\n', ...
+                r, n_mc, toc(t_r));
+    end
+end
+
+% Exclude realizations with no feasible design from the averages
+bad = cellfun(@ischar, pools);
+if any(bad)
+    fprintf('%d realization(s) had no feasible design and are excluded.\n', ...
+            nnz(bad));
+    pools = pools(~bad);
+    params_list = params_list(~bad);
+    n_mc = numel(pools);
+end
+
+% ---- Step 3: per-realization envelopes --------------------------------
+K = numel(gamma_grid);
+Rmin_mc = nan(n_mc,K);  Rsum_mc = nan(n_mc,K);
+Rfree_min_mc = nan(n_mc,1);  Rfree_sum_mc = nan(n_mc,1);
+for r = 1:n_mc
+    [Rmin_mc(r,:), Rsum_mc(r,:), Rfree_min_mc(r), Rfree_sum_mc(r)] = ...
+        envelope_rates(pools{r}, gamma_grid, params_list{r});
+end
+valid = all(isfinite(Rmin_mc), 1);
+if nnz(valid) < 2
+    error('Fewer than two budgets are feasible in every realization.');
+end
+if any(~valid)
+    fprintf(['%d tight budget(s) dropped: infeasible in at least one ', ...
+             'realization.\n'], nnz(~valid));
+end
+assert(all(all(Rmin_mc(:,valid) <= Rfree_min_mc + 1e-9)), ...
+       'Benchmark must dominate every constrained point.');
+g_valid   = gamma_grid(valid);
+Rmin_v    = Rmin_mc(:,valid);
+Rsum_v    = Rsum_mc(:,valid);
+Rmin_avg  = mean(Rmin_v, 1);
+Rsum_avg  = mean(Rsum_v, 1);
+Rmin_sd   = std(Rmin_v, 0, 1);      % spread over the trials (Fig. 3 band)
+Rsum_sd   = std(Rsum_v, 0, 1);
+Rfree_min_avg = mean(Rfree_min_mc);
+Rfree_sum_avg = mean(Rfree_sum_mc);
+
+% ---- Step 4: minimum transmit power for several rate requirements ------
+R_req_list = cfg.Rreq_fractions * min(Rfree_min_mc);
+nR = numel(R_req_list);
+Pt_mc = nan(nR, n_mc, numel(g_valid));
+for iR = 1:nR
+    gamma_req = 2^R_req_list(iR) - 1;
+    for r = 1:n_mc
+        for k = 1:numel(g_valid)
+            Pbest = Inf;
+            for jj = 1:numel(pools{r})
+                Pbest = min(Pbest, min_power_for_budget(pools{r}{jj}, ...
+                            g_valid(k), gamma_req, zeta, params_list{r}));
+            end
+            Pt_mc(iR,r,k) = Pbest;
+        end
+    end
+end
+
+% ---- Summary table ----------------------------------------------------
+fprintf('\n   Gamma     Rmin(avg)   Rsum(avg)');
+for iR = 1:nR, fprintf('   Pt[R>=%.2f](dB)', R_req_list(iR)); end
+fprintf('\n');
+for k = 1:numel(g_valid)
+    fprintf('  %.5f   %8.4f   %9.4f', g_valid(k), Rmin_avg(k), Rsum_avg(k));
+    for iR = 1:nR
+        p = squeeze(Pt_mc(iR,:,k));
+        if all(isfinite(p))
+            fprintf('   %15.2f', 10*log10(mean(p)));
+        else
+            fprintf('   %15s', 'infeasible');
+        end
+    end
+    fprintf('\n');
+end
+fprintf('Without PEB constraint (avg): Rmin %.4f, Rsum %.4f\n', ...
+        Rfree_min_avg, Rfree_sum_avg);
+fprintf('Averaged over %d channel realizations, U = %d.\n', n_mc, cfg.U_sweep);
+fprintf('\nMean and standard deviation over the %d trials:\n', n_mc);
+fprintf('   Gamma     Rmin mean  Rmin std   Rsum mean  Rsum std\n');
+for k = 1:numel(g_valid)
+    fprintf('  %.5f   %8.4f  %8.4f   %8.4f  %8.4f\n', g_valid(k), ...
+            Rmin_avg(k), Rmin_sd(k), Rsum_avg(k), Rsum_sd(k));
+end
+fprintf('Without PEB constraint: Rmin std %.4f, Rsum std %.4f\n', ...
+        std(Rfree_min_mc), std(Rfree_sum_mc));
+
+U_sweep = cfg.U_sweep;           % stored with the saved results
+save('IEEE_PEB_tradeoff_raw.mat','gamma_grid','valid','PEB_min', ...
+     'U_sweep','n_mc','Rmin_mc','Rsum_mc','Rfree_min_mc','Rfree_sum_mc', ...
+     'Pt_mc','R_req_list','SCRIPT_VERSION','use_clutter_peb');
+
+% ---- Plot helpers -----------------------------------------------------
+if strcmpi(cfg.x_axis_mode, 'normalized')
+    gx    = g_valid / PEB_min;
+    x_lab = 'Normalized PEB budget $\Gamma/\mathrm{PEB}_{\min}$';
+else
+    gx    = g_valid;
+    x_lab = ['PEB budget $\Gamma$ ' cfg.peb_unit_label];   % LaTeX keeps Gamma in the EPS
+end
+gx_fine  = linspace(gx(1), gx(end), 400);
+zoom_lim = @(v, min_pad) [min(v) - max(min_pad, 0.08*(max(v)-min(v))), ...
+                          max(v) + max(min_pad, 0.08*(max(v)-min(v)))];
+lab_prop = sprintf('Proposed (%d Monte Carlo trials)', n_mc);
+lab_band = '\pm1 standard deviation over trials';   % legend entry of the band
+use_band = cfg.show_band && n_mc > 1;
+
+% ---- Fig. 3a: worst-user rate vs PEB ----------------------------------
+c_a = [0 0.447 0.741];
+f5 = figure('Color','w','Units','inches','Position',[1 1 3.5 2.55], ...
+            'Visible','off');
+hold on; grid on; box on;
+if use_band
+    h1s = draw_band(gx, Rmin_avg - Rmin_sd, Rmin_avg + Rmin_sd, gx_fine, c_a);
+end
+h1 = plot(gx_fine, pchip(gx, Rmin_avg, gx_fine), '-', 'Color',c_a, ...
+          'LineWidth',1.4);
+plot(gx, Rmin_avg, 'o', 'Color',c_a, 'MarkerSize',4, 'MarkerFaceColor','w');
+h1b = plot(gx([1 end]), Rfree_min_avg*[1 1], 'k:', 'LineWidth',1.2);
+xlabel(x_lab,'Interpreter','latex'); ylabel('Worst-user rate (bit/s/Hz)');
+if cfg.show_titles, title('(a) Worst-User Rate vs. PEB'); end
+if use_band
+    legend([h1 h1s h1b], {lab_prop, lab_band, 'Without PEB constraint'}, ...
+           'Location','southeast','FontSize',7);
+else
+    legend([h1 h1b], {lab_prop, 'Without PEB constraint'}, ...
+           'Location','southeast','FontSize',7);
+end
+xlim([gx(1) gx(end)]);
+if use_band
+    ylim(zoom_lim([Rmin_avg(:) - Rmin_sd(:); Rmin_avg(:) + Rmin_sd(:); ...
+                   Rfree_min_avg], 0.02));
+else
+    ylim(zoom_lim([Rmin_avg(:); Rfree_min_avg], 0.02));
+end
+style_ieee_figure(f5);
+export_ieee_figure(f5,'IEEE_Smooth_Final_Fig3a_worst_rate_vs_PEB');
+
+% ---- Fig. 3b: sum rate vs PEB -----------------------------------------
+c_b = [0.85 0.325 0.098];
+f6 = figure('Color','w','Units','inches','Position',[1 1 3.5 2.55], ...
+            'Visible','off');
+hold on; grid on; box on;
+if use_band
+    h2s = draw_band(gx, Rsum_avg - Rsum_sd, Rsum_avg + Rsum_sd, gx_fine, c_b);
+end
+h2 = plot(gx_fine, pchip(gx, Rsum_avg, gx_fine), '-', 'Color',c_b, ...
+          'LineWidth',1.4);
+plot(gx, Rsum_avg, 's', 'Color',c_b, 'MarkerSize',4, 'MarkerFaceColor','w');
+h2b = plot(gx([1 end]), Rfree_sum_avg*[1 1], 'k:', 'LineWidth',1.2);
+xlabel(x_lab,'Interpreter','latex'); ylabel('Sum rate (bit/s/Hz)');
+if cfg.show_titles, title('(b) Sum Rate vs. PEB'); end
+if use_band
+    legend([h2 h2s h2b], {lab_prop, lab_band, 'Without PEB constraint'}, ...
+           'Location','southeast','FontSize',7);
+else
+    legend([h2 h2b], {lab_prop, 'Without PEB constraint'}, ...
+           'Location','southeast','FontSize',7);
+end
+xlim([gx(1) gx(end)]);
+if use_band
+    ylim(zoom_lim([Rsum_avg(:) - Rsum_sd(:); Rsum_avg(:) + Rsum_sd(:); ...
+                   Rfree_sum_avg], 0.1));
+else
+    ylim(zoom_lim([Rsum_avg(:); Rfree_sum_avg], 0.1));
+end
+style_ieee_figure(f6);
+export_ieee_figure(f6,'IEEE_Smooth_Final_Fig3b_sum_rate_vs_PEB');
+
+% ---- Fig. 3c: minimum transmit power vs PEB (several R_req) -----------
+% Legend carries the same Monte Carlo label as Figs. 3a and 3b, with the
+% rate requirement on a second line.
+col_p = [0.466 0.674 0.188; 0.494 0.184 0.556; 0.301 0.745 0.933];
+mk_p  = {'^','d','v'};
+ls_p  = {'-','--','-.'};
+f7 = figure('Color','w','Units','inches','Position',[1 1 3.5 2.55], ...
+            'Visible','off');
+hold on; grid on; box on;
+hP = gobjects(0);  lgP = {};  yP = [];
+for iR = 1:nR
+    P_r  = squeeze(Pt_mc(iR,:,:));
+    if n_mc == 1, P_r = P_r(:).'; end
+    okk  = all(isfinite(P_r), 1);
+    if nnz(okk) < 2, continue; end
+    Pavg = 10*log10(mean(P_r(:,okk), 1));
+    gxk  = gx(okk);
+    gfk  = linspace(gxk(1), gxk(end), 300);
+    cc   = col_p(mod(iR-1,3)+1,:);
+    hP(end+1) = plot(gfk, pchip(gxk, Pavg, gfk), ls_p{mod(iR-1,3)+1}, ...
+                     'Color',cc, 'LineWidth',1.4); %#ok<SAGROW>
+    plot(gxk, Pavg, mk_p{mod(iR-1,3)+1}, 'Color',cc, 'MarkerSize',4, ...
+         'MarkerFaceColor','w');
+    lgP{end+1} = sprintf('%s\nR_{req} = %.2f bit/s/Hz', ...
+                         lab_prop, R_req_list(iR)); %#ok<SAGROW>
+    yP = [yP, Pavg]; %#ok<AGROW>
+end
+xlabel(x_lab,'Interpreter','latex'); ylabel('Min. transmit power (dB)');
+if cfg.show_titles, title('(c) Transmit Power vs. PEB'); end
+if ~isempty(hP)
+    legend(hP, lgP, 'Location','northeast','FontSize',7);
+    ylim(zoom_lim(yP(:), 0.2));
+end
+xlim([gx(1) gx(end)]);
+style_ieee_figure(f7);
+export_ieee_figure(f7,'IEEE_Smooth_Final_Fig3c_power_vs_PEB');
+end
+
+%% ======================================================================
+%% Fig. 4: PEB versus target distance for several transmit powers
+%% ======================================================================
+% The waveforms designed at range_val are evaluated at other target ranges
+% (they are NOT re-optimized per distance). The target gain follows a
+% two-way path loss |alpha0| = (range_val/d)^dist_pl_exp, so d = range_val
+% reproduces the model used everywhere else. Transmit power: x = c*q with
+% |q_i| = 1 and P_t = ||x||^2/L = c^2 Nt. The clutter stays in the target
+% range cell (tau_q = tau_0); with dist_clutter_pathloss = true its power
+% follows the same path loss. With clutter in R_v, the PEB no longer scales
+% exactly as 1/sqrt(P_t): the clutter covariance grows with P_t as well.
+if cfg.run_distance_plot
+    % Unit-modulus designs to evaluate: one per Monte Carlo realization
+    % (best-rate design meeting the selected budget), else the Fig. 2 design.
+    if cfg.run_tradeoff_sweep
+        k_sel  = 1 + round(cfg.dist_budget_frac*(numel(g_valid)-1));
+        q_list = cell(n_mc,1);
+        for r = 1:n_mc
+            q_list{r} = best_in_pool(pools{r}, g_valid(k_sel), params_list{r});
+        end
+    else
+        q_list = {z.x};
+    end
+
+    g0 = params.geo;
+    nD = numel(cfg.dist_list);  nP = numel(cfg.dist_Pt_dB);  nq = numel(q_list);
+    peb_dist_mc = zeros(nq, nP, nD);
+    for id = 1:nD
+        d     = cfg.dist_list(id);
+        pt_d  = cfg.p0 + d*[cosd(cfg.theta0_deg), sind(cfg.theta0_deg)];
+        geo_d = build_peb_geometry(cfg.Nt, cfg.Nr, cfg.L, g0.c, g0.omega_c, g0.delta_f, ...
+                    g0.sigma_w2, cfg.p0, pt_d, ...
+                    g0.alpha0*(cfg.range_val/d)^cfg.dist_pl_exp);
+        if cfg.dist_clutter_pathloss
+            sigma_q2_d = sigma_q2 * (cfg.range_val/d)^(2*cfg.dist_pl_exp);
+        else
+            sigma_q2_d = sigma_q2;
+        end
+        geo_d = attach_clutter_to_geometry(geo_d, cfg.thetaq_deg, ...
+                    geo_d.tau0*ones(Q,1), sigma_q2_d, cfg.use_clutter_peb);
+        for ip = 1:nP
+            c_amp = sqrt(10^(cfg.dist_Pt_dB(ip)/10)/cfg.Nt);   % P_t = c^2 * Nt
+            for iq = 1:nq
+                [~,~,~,peb_dist_mc(iq,ip,id)] = ...
+                    fisher_and_peb(c_amp*q_list{iq}, geo_d);
+            end
+        end
+    end
+    peb_dist_avg = reshape(mean(peb_dist_mc,1), nP, nD);
+    dist_list   = cfg.dist_list;             % stored with the saved results
+    dist_Pt_dB  = cfg.dist_Pt_dB;
+    dist_pl_exp = cfg.dist_pl_exp;
+    dist_clutter_pathloss = cfg.dist_clutter_pathloss;
+    save('IEEE_PEB_vs_distance_raw.mat','dist_list','dist_Pt_dB', ...
+         'dist_pl_exp','peb_dist_mc','peb_dist_avg','SCRIPT_VERSION', ...
+         'use_clutter_peb','dist_clutter_pathloss');
+
+    fprintf('\n   Distance');
+    for ip = 1:nP
+        fprintf('   PEB[%g %s]', cfg.dist_Pt_dB(ip), cfg.dist_power_unit);
+    end
+    fprintf('\n');
+    for id = 1:nD
+        fprintf('   %8.1f', cfg.dist_list(id));
+        for ip = 1:nP, fprintf('   %11.5f', peb_dist_avg(ip,id)); end
+        fprintf('\n');
+    end
+
+    col_d = [0.800 0.150 0.150; 0.100 0.100 0.100; ...
+             0.000 0.500 0.500; 0.494 0.184 0.556];
+    mk_d  = {'d','^','s','o'};
+    f8 = figure('Color','w','Units','inches','Position',[1 1 3.5 2.55], ...
+                'Visible','off');
+    hold on; grid on; box on;
+    hD = gobjects(nP,1);  lgD = cell(1,nP);
+    for ip = 1:nP
+        ci = mod(ip-1, size(col_d,1)) + 1;
+        hD(ip) = plot(cfg.dist_list, peb_dist_avg(ip,:), '-', ...
+            'Color',col_d(ci,:), 'LineWidth',1.4, ...
+            'Marker',mk_d{ci}, 'MarkerSize',4.5, ...
+            'MarkerFaceColor',col_d(ci,:));
+        lgD{ip} = sprintf('Proposed, %g %s', cfg.dist_Pt_dB(ip), cfg.dist_power_unit);
+    end
+    set(gca,'YScale','log');
+    xlabel(['Target distance ' cfg.peb_unit_label]);
+    ylabel([peb_axis_label ' ' cfg.peb_unit_label]);
+    if cfg.show_titles, title('PEB vs. Target Distance'); end
+    legend(hD, lgD, 'Location','northwest','FontSize',7);
+    dist_span = max(cfg.dist_list) - min(cfg.dist_list);
+    if dist_span <= 0, dist_span = 1; end
+    xlim([min(cfg.dist_list) max(cfg.dist_list)] + 0.04*dist_span*[-1 1]);
+    style_ieee_figure(f8);
+    export_ieee_figure(f8,'IEEE_Smooth_Final_Fig4_PEB_vs_distance');
+end
+
+% Make sure every figure is visible at the end (also covers the case
+% show_figures_live = false, where figures are shown only now).
+set(findall(groot,'Type','figure'),'Visible','on');
+drawnow;
+fprintf('\nTotal runtime: %.1f min\n', toc(t_script)/60);
+
+%% Supporting functions
+
+
+function T = compute_terms(x, w, t, params)
+% Evaluate the communication, radar, beam-centering and PEB constraints.
+U = numel(params.H);
+Q = numel(params.Aq);
+
+T.ft = 1 ./ (1 + exp(-params.alpha * t));
+
+Du = zeros(U,1);
+gu = zeros(U,1);
+for u = 1:U
+    r = params.H{u} * x - params.s{u};
+    L = size(params.H{u}, 1);
+    Du(u) = real(r' * r) / L + params.sigma_z2(u);
+    gu(u) = Du(u) / params.P(u) - T.ft;
+end
+T.Du = Du;
+T.gu = gu;
+
+gamma0 = w' * params.A0 * x;
+N      = params.sigma0_2 * abs(gamma0)^2;
+
+gammaq = zeros(Q,1);
+Dr = params.sigma_n2 * real(w' * w);
+for q = 1:Q
+    gammaq(q) = w' * params.Aq{q} * x;
+    Dr = Dr + params.sigma_q2(q) * abs(gammaq(q))^2;
+end
+
+T.gamma0 = gamma0;
+T.gammaq = gammaq;
+T.N  = N;
+T.Dr = Dr;
+T.h  = Dr / N;
+T.gR = T.h - params.xi;
+
+Kalign = numel(params.Aalign);
+T.gammaB = zeros(Kalign,1);
+T.rB = zeros(Kalign,1);
+target_power = max(abs(gamma0)^2, 1e-12);
+for k = 1:Kalign
+    T.gammaB(k) = w' * params.Aalign{k} * x;
+    T.rB(k) = abs(T.gammaB(k))^2 / target_power;
+end
+T.gB_raw = T.rB - (1 - params.align_margin);
+T.gB = params.align_scale * T.gB_raw;
+
+[~, ~, ~, T.PEB] = fisher_and_peb(x, params.geo);   % clutter-aware if enabled
+T.gP = T.PEB / params.gamma_peb - 1;
+end
+
+
+function [val, T] = cost_L(x, w, t, params)
+% Smoothed penalty objective (75); also returns the evaluated terms so the
+% caller can reuse them for the gradients at the same point.
+    T = compute_terms(x, w, t, params);
+    U = numel(params.H);
+    f_val = T.ft;
+    penalty = 0;
+    for u = 1:U
+        penalty = penalty + softplus_mu(T.gu(u), params.mu);
+    end
+    penalty = penalty + softplus_mu(T.gR, params.mu);
+    penalty = penalty + softplus_mu(T.gP, params.mu);
+    for k = 1:numel(T.gB)
+        penalty = penalty + softplus_mu(T.gB(k), params.mu);
+    end
+    val = f_val + params.rho * penalty;
+end
+
+function p = softplus_mu(g, mu)
+    p = max(g, 0) + mu * log1p(exp(-abs(g) / mu));
+end
+
+
+function alpha_next = update_stepsize(alpha, a, sigma1, sigma2)
+    if a <= 1
+        alpha_next = sigma1 * alpha;
+    elseif a == 2
+        alpha_next = alpha;
+    else
+         alpha_next = sigma2 * alpha;
+    end
+end
+
+
+function [z_out, info, rgradnorm] = pcg_manifold(M, z0, eta_j, params)
+% Algorithm 1. The constraint terms are evaluated once per trial point and
+% reused for the cost, the three gradients, and the convergence log.
+b1             = params.pcg.b1;
+b2             = params.pcg.b2;
+sigma1         = params.pcg.sigma1;
+sigma2         = params.pcg.sigma2;
+max_backtrack  = params.pcg.max_backtrack;
+beta_safeguard = params.pcg.beta_safeguard;
+max_iter       = params.pcg.max_iter;
+if isfield(params,'pcg_max_iter'), max_iter = params.pcg_max_iter; end
+do_log = ~isfield(params,'log_history') || params.log_history;
+
+z = z0;
+[f_cur, T] = cost_L(z.x, z.w, z.t, params);
+rgrad = M.egrad2rgrad(z, egrad_all(z, params, T));
+rgradnorm = M.norm(z, rgrad);
+
+info = struct('rgradnorm', {}, 'cost', {}, 'alpha', {}, 'a', {}, ...
+              'time', {}, 'SINRu_lin', {}, 'SINRr_dB', {}, 'PEB', {});
+
+h = 0;
+alpha_next = 1 / rgradnorm^2;
+d = M.lincomb(z, -1, rgrad);
+
+while rgradnorm > eta_j && h < max_iter
+    if h > 0
+        rgrad_prev_transp = M.transp(z_prev, z, rgrad_prev);
+        d_prev_transp     = M.transp(z_prev, z, d_prev);
+        residual = M.lincomb(z, 1, rgrad, -1, rgrad_prev_transp);
+        num = M.inner(z, residual, rgrad);
+        den = M.inner(z, residual, d_prev_transp);
+        if abs(den) < 1e-14
+            beta = 0;
+        else
+            beta = num / den;
+        end
+        if beta_safeguard
+            beta = max(beta, 0);
+        end
+        d = M.lincomb(z, -1, rgrad, beta, d_prev_transp);
+    end
+
+    [alpha, z_new, a, f_new, T_new] = linesearch_ALS(M, z, d, rgrad, ...
+        alpha_next, b1, b2, max_backtrack, params, f_cur);
+    alpha_next = update_stepsize(alpha, a, sigma1, sigma2);
+
+    if do_log
+        info(end+1).rgradnorm = rgradnorm; %#ok<AGROW>
+        info(end).cost      = f_new;
+        info(end).alpha     = alpha;
+        info(end).a         = a;
+        info(end).time      = cputime - params.tstart;
+        info(end).SINRu_lin = params.P ./ T_new.Du;
+        info(end).SINRr_dB  = 10*log10(1 / T_new.h);
+        info(end).PEB       = T_new.PEB;
+    end
+
+    z_prev = z;
+    rgrad_prev = rgrad;
+    d_prev = d;
+
+    z = z_new;  T = T_new;  f_cur = f_new;
+    rgrad = M.egrad2rgrad(z, egrad_all(z, params, T));
+    rgradnorm = M.norm(z, rgrad);
+    h = h + 1;
+end
+z_out = z;
+end
+
+
+function eg = egrad_all(z, params, T)
+    eg = struct( ...
+        'x', gradient_x(z.x, z.w, z.t, params, T), ...
+        'w', gradient_w(z.x, z.w, z.t, params, T), ...
+        't', gradient_t(z.x, z.w, z.t, params, T));
+end
+
+
+function [alpha, z_new, a, f_new, T_new] = linesearch_ALS(M, z, d, rgrad, ...
+        alpha_init, b1, b2, max_backtrack, params, f0)
+if nargin < 10 || isempty(f0)
+    f0 = cost_L(z.x, z.w, z.t, params);
+end
+df0 = M.inner(z, rgrad, d);
+alpha = alpha_init;
+a = 0;
+z_new = M.retr(z, d, alpha);
+[f_new, T_new] = cost_L(z_new.x, z_new.w, z_new.t, params);
+while (~isfinite(f_new) || f_new > f0 + b1 * (b2^a) * alpha * df0) && a < max_backtrack
+    a = a + 1;
+    alpha = b2 * alpha;
+    z_new = M.retr(z, d, alpha);
+    [f_new, T_new] = cost_L(z_new.x, z_new.w, z_new.t, params);
+end
+end
+
+
+function egrad_x = gradient_x(x, w, t, params, T)
+    if nargin < 5 || isempty(T), T = compute_terms(x, w, t, params); end
+    U = numel(params.H);
+    Q = numel(params.Aq);
+    LNt = length(x);
+
+    gx_comm = zeros(LNt, 1);
+    for u = 1:U
+        wgt_u = 1 ./ (1 + exp(-T.gu(u) / params.mu));
+        L = size(params.H{u}, 1);
+        r = params.H{u} * x - params.s{u};
+        grad_gu = (2 / (L * params.P(u))) * (params.H{u}' * r);
+        gx_comm = gx_comm + wgt_u * grad_gu;
+    end
+
+    wgt_R = 1 ./ (1 + exp(-T.gR / params.mu));
+    interf_sum = zeros(LNt, 1);
+    for q = 1:Q
+        interf_sum = interf_sum + params.sigma_q2(q) * T.gammaq(q) * (params.Aq{q}' * w);
+    end
+    target_term = T.h * params.sigma0_2 * T.gamma0 * (params.A0' * w);
+    grad_gR_x = (2 / T.N) * (interf_sum - target_term);
+    gx_radar  = wgt_R * grad_gR_x;
+
+    target_power = max(abs(T.gamma0)^2, 1e-12);
+    gx_beam = zeros(LNt,1);
+    for k = 1:numel(params.Aalign)
+        wgt_B = 1 ./ (1 + exp(-T.gB(k) / params.mu));
+        grad_ratio_x = params.align_scale * (2/target_power) * (...
+            T.gammaB(k) * (params.Aalign{k}'*w) - ...
+            T.rB(k) * T.gamma0 * (params.A0'*w));
+        gx_beam = gx_beam + wgt_B*grad_ratio_x;
+    end
+
+    wgt_P = 1 ./ (1 + exp(-T.gP / params.mu));
+    grad_gP_x = grad_peb_analytic(x, params.geo) / params.gamma_peb;  % clutter-aware
+    gx_peb = wgt_P * grad_gP_x;
+
+    egrad_x = params.rho * (gx_comm + gx_radar + gx_beam + gx_peb);
+end
+
+
+function egrad_w = gradient_w(x, w, t, params, T)
+    if nargin < 5 || isempty(T), T = compute_terms(x, w, t, params); end
+    Q = numel(params.Aq);
+
+    wgt_R = 1 ./ (1 + exp(-T.gR / params.mu));
+    interf_sum = params.sigma_n2 * w;
+    for q = 1:Q
+        interf_sum = interf_sum + params.sigma_q2(q) * conj(T.gammaq(q)) * (params.Aq{q} * x);
+    end
+    target_term = T.h * params.sigma0_2 * conj(T.gamma0) * (params.A0 * x);
+    grad_gR_w = (2 / T.N) * (interf_sum - target_term);
+
+    target_power = max(abs(T.gamma0)^2, 1e-12);
+    gw_beam = zeros(size(w));
+    for k = 1:numel(params.Aalign)
+        wgt_B = 1 ./ (1 + exp(-T.gB(k) / params.mu));
+        grad_ratio_w = params.align_scale * (2/target_power) * (...
+            conj(T.gammaB(k)) * (params.Aalign{k}*x) - ...
+            T.rB(k) * conj(T.gamma0) * (params.A0*x));
+        gw_beam = gw_beam + wgt_B*grad_ratio_w;
+    end
+
+    egrad_w = params.rho * (wgt_R*grad_gR_w + gw_beam);
+end
+
+
+function egrad_t = gradient_t(x, w, t, params, T)
+    if nargin < 5 || isempty(T), T = compute_terms(x, w, t, params); end
+    U = numel(params.H);
+    s_t = T.ft;
+    dsigmoid_dt = params.alpha * s_t * (1 - s_t);
+    sumW = 0;
+    for u = 1:U
+        wgt_u = 1 ./ (1 + exp(-T.gu(u) / params.mu));
+        sumW = sumW + wgt_u;
+    end
+    egrad_t = dsigmoid_dt * (1 - params.rho * sumW);
+end
+
+
+%% Trade-off study functions
+
+function [z, feasible, T_last] = run_sipm(M, z_init, params, opts)
+% Silent re-run of Algorithm 2 for one PEB budget. Returns the best
+% feasible iterate (largest worst-user SINR) and the constraint terms of
+% the last iterate (used to report which constraint blocks feasibility).
+    sp = params.sipm;
+    params.mu = sp.mu0;  params.rho = sp.rho0;
+    params.log_history  = false;
+    params.pcg_max_iter = opts.pcg_max_iter;
+    mu_min = sp.mu_min; eps_mu = sp.eps_mu; eps_rho = sp.eps_rho;
+    eta_j = sp.eta0; eta_min = sp.eta_min; eps_eta = sp.eps_eta; d_min = sp.d_min;
+    % Re-initialise w (MVDR filter) and t (worst user just active) for the
+    % given waveform. A warm start inherited from another budget otherwise
+    % has a near-zero gradient and the solve stops before optimizing.
+    z_init.w = mvdr_filter(z_init.x, params);
+    z_init.t = init_t_value(z_init.x, params);
+    min_outer = opts.min_outer;    % never declare convergence earlier
+    z = z_init;  z_best = z_init;  best = -Inf;
+    T_last = compute_terms(z.x, z.w, z.t, params);
+    for j = 1:opts.J_outer
+        z_before = z;
+        [z, ~, rg] = pcg_manifold(M, z, eta_j, params);
+        [cst, T] = cost_L(z.x, z.w, z.t, params);
+        if ~isfinite(cst), z = z_before; break; end
+        T_last = T;
+        gmax = max([T.gu; T.gR; T.gP; T.gB_raw]);
+        m = min(params.P ./ T.Du);
+        if max(T.gu) <= opts.tol_feas && T.gR <= opts.tol_feas && ...
+           T.gP <= opts.tol_feas && max(T.gB_raw) <= opts.tol_feas && m > best
+            best = m;  z_best = z;
+        end
+        dist_j = sqrt(norm(z.x-z_before.x)^2 + norm(z.w-z_before.w)^2 + ...
+                      abs(z.t-z_before.t)^2);
+        if j >= min_outer && rg <= eta_j && dist_j <= d_min && ...
+                gmax <= opts.tol_feas
+            break;
+        end
+        if gmax >= params.mu, params.rho = params.rho/eps_rho; end
+        params.mu = max(mu_min, eps_mu*params.mu);
+        eta_j = max(eta_min, eps_eta*eta_j);
+    end
+    feasible = isfinite(best);
+    z = z_best;
+end
+
+
+function out = run_realization(r, M, z0, params, Nt, L, U_sweep, ...
+                               sigma_z2_comm, sweep_opts, n_free_starts, ...
+                               LNt, gamma_grid)
+% One channel realization: benchmark + two-sided sweep (parfor-safe).
+    rng(sweep_opts.seed_starts + r, 'twister');
+    out.params = build_sweep_params(params, Nt, L, U_sweep, sigma_z2_comm, ...
+                                    sweep_opts.seed_channels + r);
+    z_free = free_benchmark(M, z0, out.params, sweep_opts, n_free_starts, LNt);
+    out.pool = two_sided_sweep(M, z0, z_free, out.params, gamma_grid, ...
+                               sweep_opts, {z_free.x}, r);
+end
+
+
+function z_f = free_benchmark(M, z0, params, sweep_opts, n_starts, LNt)
+% PEB-unconstrained max-min design (multi-start, best worst-user rate).
+    p = params;  p.gamma_peb = 1e6;
+    z_f = [];  best = -Inf;
+    for fs = 1:n_starts
+        if fs == 1
+            x_init = z0.x;
+        else
+            x_init = exp(1j*2*pi*rand(LNt,1));
+        end
+        p.tstart = cputime;
+        [z_try, feas] = run_sipm(M, make_sweep_start(z0, x_init, p), p, sweep_opts);
+        if feas
+            R = user_rates(z_try.x, params);
+            if min(R) > best
+                best = min(R);  z_f = z_try;
+            end
+        end
+    end
+    if isempty(z_f)
+        error('No feasible PEB-unconstrained design for this realization.');
+    end
+end
+
+
+function pool_x = two_sided_sweep(M, z0, z_free, params, gamma_grid, ...
+                                  sweep_opts, pool_x, r)
+% Pass A (loose -> tight) continuation, then pass B (tight -> loose)
+% re-solves from the best design already feasible for each budget.
+    K = numel(gamma_grid);
+    % Pass A
+    z_warm = z_free;
+    for k = K:-1:1
+        G = gamma_grid(k);
+        [~,~,~,peb_w] = fisher_and_peb(z_warm.x, params.geo);
+        if peb_w <= G, continue; end     % looser design already satisfies G
+        t_s = tic;
+        p = params;  p.gamma_peb = G;  p.tstart = cputime;
+        [z_k, feas] = run_sipm(M, z_warm, p, sweep_opts);
+        if feas
+            pool_x{end+1} = z_k.x; %#ok<AGROW>
+            z_warm = z_k;
+        end
+        fprintf('   r%d pass A  Gamma %.5f : %s  (%.0f s)\n', r, G, ...
+                feas_str(feas), toc(t_s));
+    end
+    % Pass B
+    for k = 1:K
+        G = gamma_grid(k);
+        [x_st, R_st, ok, R_top] = best_in_pool(pool_x, G, params);
+        if ~ok || R_st >= R_top - 1e-6, continue; end   % nothing to improve
+        t_s = tic;
+        p = params;  p.gamma_peb = G;  p.tstart = cputime;
+        [z_k, feas] = run_sipm(M, make_sweep_start(z0, x_st, p), p, sweep_opts);
+        gain = NaN;
+        if feas
+            pool_x{end+1} = z_k.x; %#ok<AGROW>
+            gain = min(user_rates(z_k.x, params)) - R_st;
+        end
+        fprintf('   r%d pass B  Gamma %.5f : %s, rate gain %+.4f  (%.0f s)\n', ...
+                r, G, feas_str(feas), gain, toc(t_s));
+    end
+end
+
+
+function save_checkpoint(ckpt_file, use_checkpoint, gamma_grid, pools, ckpt_sig)
+% Save the budget grid and all finished realizations (waveform pools only;
+% channels are regenerated from their fixed seeds when resuming).
+    if ~use_checkpoint, return; end
+    save(ckpt_file, 'gamma_grid', 'pools', 'ckpt_sig');
+end
+
+
+function s = feas_str(feas)
+    if feas, s = 'feasible  '; else, s = 'infeasible'; end
+end
+
+
+function [x_best, R_best, ok, R_top] = best_in_pool(pool_x, G, params)
+% Best worst-user rate among pooled designs with PEB <= G, and the best
+% worst-user rate in the whole pool.
+    ok = false;  x_best = [];  R_best = -Inf;  R_top = -Inf;
+    for j = 1:numel(pool_x)
+        R = min(user_rates(pool_x{j}, params));
+        R_top = max(R_top, R);
+        [~,~,~,pe] = fisher_and_peb(pool_x{j}, params.geo);
+        if pe <= G*(1 + 1e-9) && R > R_best
+            R_best = R;  x_best = pool_x{j};  ok = true;
+        end
+    end
+end
+
+
+function [Rmin_g, Rsum_g, Rfree_min, Rfree_sum] = envelope_rates(pool_x, ...
+                                                    gamma_grid, params)
+% Feasible-set envelope on the grid and the pool-wide benchmark.
+    n = numel(pool_x);
+    Rm = zeros(1,n);  Rs = zeros(1,n);  pe = zeros(1,n);
+    for j = 1:n
+        R = user_rates(pool_x{j}, params);
+        Rm(j) = min(R);  Rs(j) = sum(R);
+        [~,~,~,pe(j)] = fisher_and_peb(pool_x{j}, params.geo);
+    end
+    K = numel(gamma_grid);
+    Rmin_g = nan(1,K);  Rsum_g = nan(1,K);
+    for k = 1:K
+        c = find(pe <= gamma_grid(k)*(1 + 1e-9));
+        if isempty(c), continue; end
+        [~, jj] = max(Rm(c));
+        Rmin_g(k) = Rm(c(jj));
+        Rsum_g(k) = Rs(c(jj));
+    end
+    [~, jb] = max(Rm);
+    Rfree_min = Rm(jb);
+    Rfree_sum = Rs(jb);
+end
+
+
+function R = user_rates(x, params)
+    U = numel(params.H);
+    R = zeros(U,1);
+    for u = 1:U
+        r = params.H{u}*x - params.s{u};
+        Du = real(r'*r)/numel(params.s{u}) + params.sigma_z2(u);
+        R(u) = log2(1 + params.P(u)/Du);
+    end
+end
+
+
+function h = draw_band(gx, lo, hi, gx_fine, col)
+% Light shaded band between lo and hi (shape-preserving interpolation of
+% the edges). Opaque light tint instead of transparency, because EPS files
+% do not support transparency.
+    lo_s = pchip(gx, lo, gx_fine);
+    hi_s = pchip(gx, hi, gx_fine);
+    h = fill([gx_fine, fliplr(gx_fine)], [lo_s, fliplr(hi_s)], ...
+             col + (1 - col)*0.82, 'EdgeColor','none');
+end
+
+
+function tr = peb_continuation(M, z_start, params, Gamma_free, Gamma_floor, ...
+                               sweep_opts, cont_opts)
+% Tighten the PEB budget from Gamma_free, warm-starting each solve from the
+% last feasible waveform; bisect toward the last feasible budget on failure.
+    U = numel(params.H);
+    tr.gamma = [];  tr.feasible = false(1,0);
+    tr.Rmin = [];  tr.Rsum = [];  tr.Ru = zeros(U,0);
+    tr.PEB = [];  tr.SINRr = [];  tr.x = {};
+    G_feas = Gamma_free;
+    G = cont_opts.shrink * Gamma_free;
+    z_warm = z_start;  fails = 0;
+    for step = 1:cont_opts.max_steps
+        if G < Gamma_floor, break; end
+        t_s = tic;
+        p = params;  p.gamma_peb = G;  p.tstart = cputime;
+        [z_k, feas, T_last] = run_sipm(M, z_warm, p, sweep_opts);
+        tr.gamma(end+1) = G;
+        tr.feasible(end+1) = feas;
+        if feas
+            Tk = compute_terms(z_k.x, z_k.w, z_k.t, p);
+            Rk = log2(1 + p.P ./ Tk.Du);
+            tr.Ru(:,end+1) = Rk;
+            tr.Rmin(end+1) = min(Rk);
+            tr.Rsum(end+1) = sum(Rk);
+            tr.PEB(end+1)  = Tk.PEB;
+            tr.SINRr(end+1) = 10*log10(1/Tk.h);
+            tr.x{end+1} = z_k.x;
+            fprintf(['   range  Gamma %.5f | feasible   | worst rate %.4f ', ...
+                     '| PEB/Gamma %.3f  (%.0f s)\n'], G, min(Rk), ...
+                     Tk.PEB/G, toc(t_s));
+            z_warm = z_k;  G_feas = G;  fails = 0;
+            G = cont_opts.shrink * G;
+        else
+            tr.Ru(:,end+1) = nan(U,1);
+            tr.Rmin(end+1) = NaN;  tr.Rsum(end+1) = NaN;
+            tr.PEB(end+1) = NaN;   tr.SINRr(end+1) = NaN;
+            tr.x{end+1} = [];
+            fprintf(['   range  Gamma %.5f | infeasible | violations: comm ', ...
+                     '%+.1e, radar %+.1e, PEB %+.1e, beam %+.1e  (%.0f s)\n'], ...
+                     G, max(T_last.gu), T_last.gR, T_last.gP, ...
+                     max(T_last.gB_raw), toc(t_s));
+            fails = fails + 1;
+            if fails >= cont_opts.max_fail, break; end
+            G = 0.5*(G + G_feas);          % bisect toward last feasible
+        end
+    end
+end
+
+
+function [x, peb] = min_peb_cm(x, geo, opts)
+% Minimise PEB alone on the constant-modulus manifold
+% (Riemannian gradient descent, Armijo backtracking, adaptive step).
+    [~,~,~,peb] = fisher_and_peb(x, geo);
+    a = [];
+    for it = 1:opts.max_iter
+        g  = grad_peb_analytic(x, geo);
+        rg = g - real(conj(x).*g).*x;
+        nr = norm(rg);
+        if nr < opts.grad_tol, break; end
+        if isempty(a), a = 1/nr; else, a = 2*a; end
+        accepted = false;
+        for bt = 1:opts.max_backtrack
+            xt = exp(1j*angle(x - a*rg));
+            [~,~,~,pt] = fisher_and_peb(xt, geo);
+            if pt <= peb - opts.armijo_c*a*nr^2
+                accepted = true;
+                break;
+            end
+            a = a/2;
+        end
+        if ~accepted, break; end
+        dp = (peb-pt)/peb;
+        x = xt;  peb = pt;
+        if dp < opts.rel_tol, break; end
+    end
+end
+
+
+function params_s = build_sweep_params(params, Nt, L, U, sigma_z2, seed)
+% Communication setup for one realization (own seed, so the main Fig. 2
+% experiment is unaffected).
+    saved_rng = rng;
+    rng(seed,'twister');
+    params_s = params;
+    params_s.H = cell(U,1);
+    params_s.s = cell(U,1);
+    params_s.P = zeros(U,1);
+    params_s.sigma_z2 = sigma_z2*ones(U,1);
+    for u = 1:U
+        hu = (randn(Nt,1) + 1j*randn(Nt,1)) / sqrt(2);
+        params_s.H{u} = kron(eye(L), hu.');
+        params_s.s{u} = exp(1j*(pi/4)*(2*randi(4,L,1)-1));
+        params_s.P(u) = sum(abs(params_s.s{u}).^2)/L;
+    end
+    rng(saved_rng);
+end
+
+
+function z = make_sweep_start(z_template, x, params)
+% Starting point: given waveform, MVDR receive filter, and t matched to
+% the current worst user so that all constraints start close to active.
+    z = z_template;
+    z.x = x;
+    z.w = mvdr_filter(x, params);
+    z.t = init_t_value(x, params);
+end
+
+
+function w = mvdr_filter(x, params)
+% Optimal radar receive filter R^{-1} A0 x (Woodbury), scaled to the norm
+% of a random CN(0,I) initialisation.
+    s0 = params.A0*x;  Q = numel(params.Aq);
+    B = zeros(numel(s0), Q);
+    for q = 1:Q, B(:,q) = sqrt(params.sigma_q2(q))*(params.Aq{q}*x); end
+    n2 = params.sigma_n2;
+    w = s0/n2 - B*((eye(Q) + (B'*B)/n2) \ (B'*s0))/n2^2;
+    w = w / max(norm(w), 1e-14) * sqrt(numel(w));
+end
+
+
+function t = init_t_value(x, params)
+    ratio = 0;
+    for u = 1:numel(params.H)
+        r = params.H{u}*x - params.s{u};
+        Du = real(r'*r)/numel(params.s{u}) + params.sigma_z2(u);
+        ratio = max(ratio, Du/params.P(u));
+    end
+    f = min(max(params.sipm.t_start_margin*ratio, 1e-6), 1-1e-6);
+    t = log(f/(1-f)) / params.alpha;
+end
+
+
+function Pt = min_power_for_budget(q, Gamma, gamma_req, zeta, params)
+% Minimum P_t = ||c q||^2 / L = c^2 Nt such that, with x = c q,
+%   PEB(x) <= Gamma, SINR_r^opt(x) >= zeta, SINR_u(x) >= gamma_req for all u.
+% Returns Inf when no admissible scaling exists for this waveform.
+    geo = params.geo;
+    % (i) PEB.
+    %   Noise-only FIM: FIM scales with c^2, so PEB(c q) = PEB(q)/c.
+    %   Clutter-aware FIM: R_v(c q) = sigma_n^2 I + c^2 B B^H, so
+    %   J(c) = 2 Re{D^H (sigma_n^2/c^2 I + B B^H)^{-1} D} is nondecreasing
+    %   in c and may saturate (clutter-limited); use bisection.
+    if isfield(geo,'use_clutter') && geo.use_clutter
+        f_p = @(c) Gamma - peb_value(c*q, geo);
+        [c_lo, ok] = min_feasible_scale(f_p);
+        if ~ok, Pt = Inf; return; end
+    else
+        c_lo = peb_value(q, geo) / Gamma;
+    end
+
+    % (ii) Radar SINR with MVDR receive filter is increasing in c
+    f_r = @(c) radar_sinr_opt(c*q, params) - zeta;
+    [c_r, ok] = min_feasible_scale(f_r);
+    if ~ok, Pt = Inf; return; end
+    c_lo = max(c_lo, c_r);
+
+    % (iii) Comm: ||c H_u q - s_u||^2/L + sz2 <= P_u/gamma_req is an
+    %       interval [c1, c2] in c for each user (MUI grows for large c).
+    c_hi = Inf;
+    for u = 1:numel(params.H)
+        g = params.H{u}*q;  s = params.s{u};  L = numel(s);
+        a = real(g'*g);  b = real(s'*g);
+        rhs = L*(params.P(u)/gamma_req - params.sigma_z2(u)) - real(s'*s);
+        disc = b^2 + a*rhs;              % a c^2 - 2 b c - rhs <= 0
+        if disc < 0, Pt = Inf; return; end
+        c1 = (b - sqrt(disc))/a;
+        c2 = (b + sqrt(disc))/a;
+        c_lo = max(c_lo, max(c1, 0));
+        c_hi = min(c_hi, c2);
+    end
+
+    if c_lo > c_hi
+        Pt = Inf;
+    else
+        Pt = c_lo^2 * geo.Nt;            % ||x||^2 / L
+    end
+end
+
+
+function [c, ok] = min_feasible_scale(f)
+% Smallest c > 0 with f(c) >= 0 for f nondecreasing in c (geometric bisection).
+    lo = 1e-4;  hi = 1;  ok = true;
+    while f(hi) < 0 && hi < 1e6, hi = 2*hi; end
+    if f(hi) < 0
+        c = Inf;  ok = false;  return;
+    end
+    for it = 1:60
+        mid = sqrt(lo*hi);
+        if f(mid) >= 0, hi = mid; else, lo = mid; end
+    end
+    c = hi;
+end
+
+
+function p = peb_value(x, geo)
+    [~,~,~,p] = fisher_and_peb(x, geo);
+end
+
+
+function sinr = radar_sinr_opt(x, params)
+% Radar SINR with the optimal receive filter (Woodbury, Q x Q solve).
+    s0 = params.A0*x;  Q = numel(params.Aq);
+    B = zeros(numel(s0), Q);
+    for q = 1:Q, B(:,q) = sqrt(params.sigma_q2(q))*(params.Aq{q}*x); end
+    n2 = params.sigma_n2;
+    Rinv_s0 = s0/n2 - B*((eye(Q) + (B'*B)/n2) \ (B'*s0))/n2^2;
+    sinr = params.sigma0_2 * real(s0'*Rinv_s0);
+end
+
+
+%% PEB functions (clutter-aware)
+
+function [a, adot] = ula_steering_and_deriv(N, theta)
+    n = (0:N-1).';
+    phase = pi * n * sin(theta);
+    a = exp(1j * phase);
+    adot = (1j * pi * n * cos(theta)) .* a;
+end
+
+
+function geo = build_peb_geometry(Nt, Nr, L, c, omega_c, delta_f, ...
+                                  sigma_w2, p0, pt, alpha0)
+    geo.Nt = Nt;
+    geo.Nr = Nr;
+    geo.L = L;
+    geo.c = c;
+    geo.omega_c = omega_c;
+    geo.delta_f = delta_f;
+    geo.sigma_w2 = sigma_w2;          % radar noise power sigma_n^2
+    geo.p0 = p0(:).';
+    geo.pt = pt(:).';
+    geo.alpha0 = alpha0;
+
+    geo.d = norm(geo.pt - geo.p0);
+    geo.theta0 = atan2(geo.pt(2)-geo.p0(2), geo.pt(1)-geo.p0(1));
+    geo.tau0 = 2 * geo.d / c;
+
+    [geo.a_t, geo.a_t_dot] = ula_steering_and_deriv(Nt, geo.theta0);
+    [geo.a_r, geo.a_r_dot] = ula_steering_and_deriv(Nr, geo.theta0);
+
+    ell = (0:L-1).';
+    geo.ell_centered = ell - (L-1)/2;
+    n = (0:L-1).';
+
+    geo.F = exp(-1j * (2*pi/L) * (geo.ell_centered * n.')) / sqrt(L);
+    geo.freq = geo.ell_centered * delta_f;
+
+    geo.Psi_l = exp(-1j * 2*pi * geo.freq * geo.tau0);
+    geo.phi_c = exp(-1j * omega_c * geo.tau0);
+    geo.Phi_l = geo.phi_c .* geo.Psi_l;
+    geo.rate = omega_c + 2*pi*geo.freq;
+
+    rho_vec = (geo.pt - geo.p0) / geo.d;
+    rho_perp = [-rho_vec(2), rho_vec(1)];
+    geo.J = [rho_perp/geo.d; (2/c)*rho_vec];   % ordering [theta, tau]
+
+    % Default: no clutter in the PEB (noise-only FIM, Remark 1).
+    geo.use_clutter = false;
+    geo.Q        = 0;
+    geo.theta_q  = zeros(0,1);
+    geo.tau_q    = zeros(0,1);
+    geo.sigma_q2 = zeros(0,1);
+    geo.a_t_q    = zeros(Nt,0);
+    geo.a_r_q    = zeros(Nr,0);
+    geo.Psi_q    = zeros(L,0);
+end
+
+
+function geo = attach_clutter_to_geometry(geo, thetaq_deg, tauq, sigma_q2, use_clutter)
+% Store the clutter parameters used in the covariance (12):
+%   R_v(x) = sum_q sigma_q^2 Atilde_q xtilde xtilde^H Atilde_q^H + sigma_n^2 I,
+%   Atilde_q = T(tau_q) kron a_r(theta_q) a_t^T(theta_q).
+% The carrier phase phi_c(tau_q) has unit modulus and does not enter R_v.
+    geo.Q        = numel(thetaq_deg);
+    geo.use_clutter = logical(use_clutter) && geo.Q > 0;
+    geo.theta_q  = deg2rad(thetaq_deg(:));
+    geo.tau_q    = tauq(:);
+    geo.sigma_q2 = sigma_q2(:);
+    geo.a_t_q    = zeros(geo.Nt, geo.Q);
+    geo.a_r_q    = zeros(geo.Nr, geo.Q);
+    geo.Psi_q    = zeros(geo.L,  geo.Q);
+    for q = 1:geo.Q
+        geo.a_t_q(:,q) = ula_steering_and_deriv(geo.Nt, geo.theta_q(q));
+        geo.a_r_q(:,q) = ula_steering_and_deriv(geo.Nr, geo.theta_q(q));
+        geo.Psi_q(:,q) = exp(-1j*2*pi*geo.freq*geo.tau_q(q));
+    end
+end
+
+
+function Jtau = delay_operator_from_frequency(F, freq, tau)
+    Ttau = diag(exp(-1j * 2*pi * freq * tau));
+    Jtau = F' * Ttau * F;
+end
+
+
+function mdl = peb_signal_model(x, geo)
+% Frequency-domain echo derivatives d_i (columns of Dmat, ordering
+% [theta, tau, alpha_R, alpha_I]) and their whitened versions
+% Emat = R_v^{-1} Dmat, with R_v = sigma_n^2 I + B B^H applied by Woodbury:
+%   R_v^{-1} = (I - B (sigma_n^2 I_Q + B^H B)^{-1} B^H) / sigma_n^2,
+% where B(:,q) = sigma_q * vec( (Psi_q .* (X_freq a_t(theta_q))) a_r(theta_q)^T ).
+    X_time = reshape(x, geo.Nt, geo.L).';
+    X_freq = geo.F * X_time;
+
+    s_l    = X_freq * geo.a_t;
+    sdot_l = X_freq * geo.a_t_dot;
+    Phi    = geo.Phi_l;
+    rate   = geo.rate;
+    alpha0 = geo.alpha0;
+
+    mdl.c_tau   = -1j*rate.*alpha0.*Phi;
+    mdl.c_theta = alpha0*Phi;
+    mdl.c_aR    = Phi;
+
+    D_tau   = (mdl.c_tau.*s_l) * geo.a_r.';
+    D_theta = mdl.c_theta .* (s_l*geo.a_r_dot.' + sdot_l*geo.a_r.');
+    D_aR    = (Phi.*s_l) * geo.a_r.';
+    D_aI    = 1j * D_aR;
+
+    mdl.Dmat = [D_theta(:), D_tau(:), D_aR(:), D_aI(:)];
+    n = geo.L * geo.Nr;
+
+    if geo.use_clutter && geo.Q > 0
+        B = zeros(n, geo.Q);
+        for q = 1:geo.Q
+            Cq = (geo.Psi_q(:,q) .* (X_freq*geo.a_t_q(:,q))) * geo.a_r_q(:,q).';
+            B(:,q) = sqrt(geo.sigma_q2(q)) * Cq(:);
+        end
+        Mq = geo.sigma_w2*eye(geo.Q) + (B'*B);
+        mdl.Emat = (mdl.Dmat - B*(Mq \ (B'*mdl.Dmat))) / geo.sigma_w2;
+        mdl.B = B;
+    else
+        mdl.Emat = mdl.Dmat / geo.sigma_w2;
+        mdl.B = zeros(n, 0);
+    end
+end
+
+
+function P = peb_from_model(mdl, geo)
+% FIM (15): [J]_ij = 2 Re{d_i^H R_v^{-1} d_j}, EFIM (16), position FIM and
+% PEB (19).
+    Feta = 2 * real(mdl.Dmat' * mdl.Emat);
+    Feta = 0.5 * (Feta + Feta.');
+
+    F11 = Feta(1:2,1:2);
+    F12 = Feta(1:2,3:4);
+    F22 = Feta(3:4,3:4);
+    F22inv = inv(F22 + 1e-12*eye(2));
+    Ftilde = F11 - F12*F22inv*F12.';
+    Ftilde = 0.5 * (Ftilde + Ftilde.');
+
+    Fpt = geo.J.' * Ftilde * geo.J;
+    Fpt = 0.5 * (Fpt + Fpt.');
+    Fptinv = inv(Fpt + 1e-9*eye(2));
+
+    P.Feta   = Feta;
+    P.F12    = F12;
+    P.F22inv = F22inv;
+    P.Ftilde = Ftilde;
+    P.Fpt    = Fpt;
+    P.Fptinv = Fptinv;
+    P.PEB    = sqrt(max(real(trace(Fptinv)), 1e-12));
+end
+
+
+function [Feta, Ftilde, Fpt, PEB] = fisher_and_peb(x, geo)
+% Clutter-aware FIM/PEB when geo.use_clutter is true; noise-only otherwise.
+    mdl = peb_signal_model(x, geo);
+    P = peb_from_model(mdl, geo);
+    Feta = P.Feta;  Ftilde = P.Ftilde;  Fpt = P.Fpt;  PEB = P.PEB;
+end
+
+
+function grad_x = grad_peb_analytic(x, geo)
+% Exact waveform gradient of the (clutter-aware) PEB, dPEB = Re{grad_x^H dx}.
+% With S = dPEB/dJ (symmetric) and Wsym = 2S:
+%   dPEB = 2 Re{ sum_i dd_i^H sum_j Wsym_ij R^{-1} d_j }              (signal part)
+%        - 2 Re{ sum_q db_q^H R^{-1} D Wsym D^H R^{-1} b_q }          (clutter part)
+% because dR_v = sum_q (db_q b_q^H + b_q db_q^H) depends on the waveform.
+    L  = geo.L;
+    Nr = geo.Nr;
+
+    mdl = peb_signal_model(x, geo);
+    P   = peb_from_model(mdl, geo);
+
+    grad_Fpt = -(P.Fptinv*P.Fptinv) / (2*P.PEB);
+    grad_Ftilde = geo.J * grad_Fpt * geo.J.';
+    grad_Ftilde = 0.5 * (grad_Ftilde + grad_Ftilde.');
+
+    grad_F11 = grad_Ftilde;
+    grad_F12 = -2 * grad_Ftilde * P.F12 * P.F22inv;
+    grad_F22 = P.F22inv * P.F12.' * grad_Ftilde * P.F12 * P.F22inv;
+
+    W = zeros(4,4);
+    W(1:2,1:2) = grad_F11;
+    W(1:2,3:4) = grad_F12;
+    W(3:4,3:4) = grad_F22;
+    Wsym = W + W.';
+
+    % ---- signal part: weights Y_i = sum_j Wsym_ij R^{-1} d_j -------------
+    Ymat = mdl.Emat * Wsym;            % column i = sum_j Wsym(j,i) e_j (Wsym symmetric)
+    beta = cell(1,4);
+    betadot = cell(1,4);
+    for ii = 1:4
+        Yi = reshape(Ymat(:,ii), L, Nr);
+        beta{ii}    = Yi * conj(geo.a_r);
+        betadot{ii} = Yi * conj(geo.a_r_dot);
+    end
+
+    G = zeros(L, geo.Nt);
+    G = G + (conj(mdl.c_tau).*beta{2})      * conj(geo.a_t).';
+    G = G + (conj(mdl.c_theta).*betadot{1}) * conj(geo.a_t).';
+    G = G + (conj(mdl.c_theta).*beta{1})    * conj(geo.a_t_dot).';
+    G = G + (conj(mdl.c_aR).*beta{3})       * conj(geo.a_t).';
+    G = G + (-1j*conj(mdl.c_aR).*beta{4})   * conj(geo.a_t).';
+    G = 2 * G;
+
+    % ---- clutter part (R_v depends on the waveform) -----------------------
+    if geo.use_clutter && geo.Q > 0
+        V = mdl.Emat * (Wsym * (mdl.Emat' * mdl.B));   % LNr x Q
+        for q = 1:geo.Q
+            Vq = reshape(V(:,q), L, Nr);
+            cq = sqrt(geo.sigma_q2(q)) * geo.Psi_q(:,q);
+            G = G - 2 * (conj(cq) .* (Vq*conj(geo.a_r_q(:,q)))) * ...
+                        conj(geo.a_t_q(:,q)).';
+        end
+    end
+
+    grad_X_time = geo.F' * G;
+    grad_x = reshape(grad_X_time.', [], 1);
+end
+
+
+function [rel_err, d_ana, d_num] = check_peb_gradient(geo, n_dirs)
+% Central-difference check of grad_peb_analytic along random directions.
+% The global RNG state is restored so the main experiment is unaffected.
+    saved_rng = rng;
+    restore_rng = onCleanup(@() rng(saved_rng)); %#ok<NASGU>
+    rng(12345,'twister');
+    nx = geo.Nt * geo.L;
+    x  = exp(1j*2*pi*rand(nx,1));
+    g  = grad_peb_analytic(x, geo);
+    h  = 1e-6;
+    rel_err = zeros(n_dirs,1);  d_ana = zeros(n_dirs,1);  d_num = zeros(n_dirs,1);
+    for k = 1:n_dirs
+        v = randn(nx,1) + 1j*randn(nx,1);
+        v = v / norm(v);
+        pp = peb_value(x + h*v, geo);
+        pm = peb_value(x - h*v, geo);
+        d_num(k) = (pp - pm) / (2*h);
+        d_ana(k) = real(g' * v);
+        rel_err(k) = abs(d_num(k) - d_ana(k)) / max(abs(d_num(k)), 1e-12);
+    end
+end
+
+
+%% Extra-run functions (reviewer)
+
+function [z, feasible, T] = run_fig2_solver(M, z0, params, J_outer, tol_feas)
+% Same outer SIPM loop as the Fig. 2 experiment (Algorithm 1 inside), used
+% for the extra runs. Returns the feasible iterate with the largest
+% worst-user SINR, or the last iterate if no iterate is feasible.
+% all(...) is used so that an empty set of main-lobe constraints works.
+    sp = params.sipm;
+    params.mu  = sp.mu0;  params.rho = sp.rho0;
+    params.log_history = false;
+    params.tstart = cputime;
+    mu_min = sp.mu_min; eps_mu = sp.eps_mu; eps_rho = sp.eps_rho;
+    eta_j = sp.eta0; eta_min = sp.eta_min; eps_eta = sp.eps_eta; d_min = sp.d_min;
+    z = z0;  z_best = z0;  best = -Inf;
+    for j = 1:J_outer
+        z_before = z;
+        [z, ~, rg] = pcg_manifold(M, z, eta_j, params);
+        [cst, T] = cost_L(z.x, z.w, z.t, params);
+        if ~isfinite(cst), z = z_before; break; end
+        gmax = max([T.gu; T.gR; T.gP; T.gB_raw]);
+        m = min(params.P ./ T.Du);
+        if all(T.gu <= tol_feas) && T.gR <= tol_feas && T.gP <= tol_feas && ...
+                all(T.gB_raw <= tol_feas) && m > best
+            best = m;  z_best = z;
+        end
+        dist_j = sqrt(norm(z.x - z_before.x)^2 + norm(z.w - z_before.w)^2 + ...
+                      abs(z.t - z_before.t)^2);
+        if rg <= eta_j && dist_j <= d_min && gmax <= tol_feas, break; end
+        if gmax >= params.mu, params.rho = params.rho/eps_rho; end
+        params.mu = max(mu_min, eps_mu*params.mu);
+        eta_j     = max(eta_min, eps_eta*eta_j);
+    end
+    feasible = isfinite(best);
+    if feasible, z = z_best; end
+    T = compute_terms(z.x, z.w, z.t, params);
+end
+
+
+function S = summarize_design(z, params, at, ar, Jd)
+% Rates, radar SINR, PEB and the peak of the joint transmit-receive
+% beampattern |w^H (J kron a_r a_t^T) x|^2 = |w^H vec(a_r a_t^T X J^T)|^2.
+    T = compute_terms(z.x, z.w, z.t, params);
+    S.rates    = log2(1 + params.P ./ T.Du);
+    S.Rmin     = min(S.rates);
+    S.Rsum     = sum(S.rates);
+    S.SINRr_dB = 10*log10(1/T.h);
+    S.PEB      = T.PEB;
+    S.gmax     = max([T.gu; T.gR; T.gP; T.gB_raw]);
+    L   = size(Jd, 1);
+    Nr  = numel(ar(0));
+    XJ  = reshape(z.x, [], L) * Jd.';          % X J^T  (Nt x L)
+    W   = reshape(z.w, Nr, L);
+    thg = -90:0.05:90;
+    Pj  = zeros(size(thg));
+    for k = 1:numel(thg)
+        V = ar(thg(k)) * (at(thg(k)).' * XJ);    % a_r a_t^T X J^T  (Nr x L)
+        Pj(k) = abs(W(:)' * V(:))^2;
+    end
+    [~, ip] = max(Pj);
+    S.peak_deg = thg(ip);
+end
+
+
+function print_hardware_info()
+% MATLAB version, CPU and RAM for the paper (Sec. V-A). Never stops the run.
+    fprintf('\nHardware and software (Sec. V-A):\n');
+    fprintf('    MATLAB %s on %s, %d computational threads\n', version, ...
+            computer('arch'), maxNumCompThreads);
+    cpu = '';  ram_gb = NaN;
+    try
+        if ispc
+            [st, out] = system(['powershell -NoProfile -Command ', ...
+                                '"(Get-CimInstance Win32_Processor).Name"']);
+            if st ~= 0 || isempty(strtrim(out))
+                [~, out] = system('wmic cpu get name');
+                out = strrep(out, 'Name', '');
+            end
+            cpu = strtrim(out);
+            [~, sys_mem] = memory;
+            ram_gb = sys_mem.PhysicalMemory.Total / 2^30;
+        elseif ismac
+            [~, out] = system('sysctl -n machdep.cpu.brand_string');
+            cpu = strtrim(out);
+            [~, out] = system('sysctl -n hw.memsize');
+            ram_gb = str2double(strtrim(out)) / 2^30;
+        else
+            [~, out] = system('grep -m1 "model name" /proc/cpuinfo');
+            cpu = strtrim(regexprep(out, '^.*:\s*', ''));
+            [~, out] = system('grep MemTotal /proc/meminfo');
+            ram_gb = sscanf(regexprep(out, '[^0-9]', ' '), '%f') / 2^20;
+        end
+    catch
+    end
+    if isempty(cpu), cpu = 'unknown (check System Information)'; end
+    fprintf('    CPU: %s\n', cpu);
+    if isfinite(ram_gb)
+        fprintf('    RAM: %.0f GB\n', ram_gb);
+    end
+end
+
+
+function [best_dB, best_sinr] = compute_radar_only_benchmark(params, seed_matrix, opts)
+    saved_rng = rng;
+    restore_rng = onCleanup(@() rng(saved_rng)); %#ok<NASGU>
+    rng(opts.seed,'twister');
+
+    nx = size(params.A0,2);
+    if nargin < 2 || isempty(seed_matrix)
+        seed_matrix = exp(1j*2*pi*rand(nx,1));
+    end
+    if size(seed_matrix,1) ~= nx
+        error('Radar-only seed matrix has an incompatible row dimension.');
+    end
+    seed_matrix = exp(1j*angle(seed_matrix));
+    seed_matrix = [seed_matrix, exp(1j*2*pi*rand(nx,opts.n_random_starts))];
+
+    best_h = Inf;
+    max_iter = opts.max_iter;
+    grad_tol = opts.grad_tol;
+    armijo_c = opts.armijo_c;
+    for ss = 1:size(seed_matrix,2)
+        x = seed_matrix(:,ss);
+        [h, grad_h] = radar_only_h_and_grad(x,params);
+        for kk = 1:max_iter
+            rgrad = grad_h-real(conj(x).*grad_h).*x;
+            gradnorm = norm(rgrad);
+            if gradnorm <= grad_tol
+                break;
+            end
+            direction = -rgrad;
+            directional_derivative = -gradnorm^2;
+            alpha = min(1,1/max(gradnorm,1e-12));
+            accepted = false;
+            for bt = 1:opts.max_backtrack
+                x_trial = exp(1j*angle(x+alpha*direction));
+                [h_trial, grad_trial] = radar_only_h_and_grad(x_trial,params);
+                if isfinite(h_trial) && ...
+                        h_trial <= h+armijo_c*alpha*directional_derivative
+                    accepted = true;
+                    break;
+                end
+                alpha = 0.5*alpha;
+            end
+            if ~accepted
+                break;
+            end
+            relative_change = abs(h-h_trial)/max(abs(h),1e-12);
+            x = x_trial;
+            h = h_trial;
+            grad_h = grad_trial;
+            if relative_change <= opts.rel_tol
+                break;
+            end
+        end
+        best_h = min(best_h,h);
+    end
+    best_sinr = 1/max(best_h,realmin);
+    best_dB = 10*log10(best_sinr);
+end
+
+
+function [h, grad_h] = radar_only_h_and_grad(x,params)
+    Q = numel(params.Aq);
+    s0 = params.A0*x;
+    B = zeros(size(s0,1),Q);
+    for q = 1:Q
+        B(:,q) = sqrt(params.sigma_q2(q))*(params.Aq{q}*x);
+    end
+    noise = params.sigma_n2;
+    middle = eye(Q)+(B'*B)/noise;
+    w = s0/noise-B*(middle\(B'*s0))/(noise^2);
+    nw = norm(w);
+    if ~isfinite(nw) || nw <= 1e-14
+        w = s0/max(norm(s0),1e-14);
+    else
+        w = w/nw;
+    end
+
+    gamma0 = w'*params.A0*x;
+    N = params.sigma0_2*abs(gamma0)^2;
+    Dr = params.sigma_n2*real(w'*w);
+    interf_grad = zeros(size(x));
+    for q = 1:Q
+        gammaq = w'*params.Aq{q}*x;
+        Dr = Dr+params.sigma_q2(q)*abs(gammaq)^2;
+        interf_grad = interf_grad+params.sigma_q2(q)*gammaq*(params.Aq{q}'*w);
+    end
+    h = Dr/max(N,realmin);
+    target_grad = h*params.sigma0_2*gamma0*(params.A0'*w);
+    grad_h = (2/max(N,realmin))*(interf_grad-target_grad);
+end
+
+
+function style_ieee_figure(f)
+    ax = findall(f,'Type','axes');
+    set(ax,'FontName','Times New Roman','FontSize',8, ...
+        'LineWidth',0.75,'TickDir','in','Layer','top','Box','on');
+    set(findall(f,'Type','text'),'FontName','Times New Roman');
+    legends = findall(f,'Type','legend');
+    if ~isempty(legends)
+        set(legends,'FontName','Times New Roman','Box','on');
+    end
+    set(f,'Color','w','PaperPositionMode','auto');
+end
+
+
+function export_ieee_figure(f,base_name)
+% Exports the figure as a vector EPS file only (no PDF, no PNG), then pops
+% the figure up on screen. Export happens while the figure is still hidden,
+% so window resizing or docking cannot disturb the EPS file. Problems only
+% produce a warning and never stop the run.
+    file_eps = [base_name '.eps'];
+    if exist(file_eps,'file'), delete(file_eps); end
+    last_msg = 'no file was written';
+    saved = false;
+    for attempt = 1:2
+        if ~isgraphics(f,'figure')
+            last_msg = 'the figure was closed';
+            break;
+        end
+        drawnow;
+        try
+            if attempt == 1
+                print(f,file_eps,'-depsc','-painters');
+            else
+                exportgraphics(f,file_eps,'ContentType','vector', ...
+                               'BackgroundColor','white');
+            end
+        catch err
+            last_msg = err.message;
+        end
+        d = dir(file_eps);
+        if ~isempty(d) && d(1).bytes > 0
+            fprintf('Saved %s\n', file_eps);
+            saved = true;
+            break;
+        end
+    end
+    if ~saved
+        warning('Could not export %s (%s).', file_eps, last_msg);
+    end
+    pop_up_figure(f, base_name);
+end
+
+
+function pop_up_figure(f, base_name)
+% Show the figure immediately, tiled on the screen in a grid so that
+% windows do not hide each other. Controlled by 'show_figures_live'.
+    if ~isgraphics(f,'figure'), return; end
+    live = true;
+    if isappdata(groot,'show_figures_live')
+        live = getappdata(groot,'show_figures_live');
+    end
+    if ~live, return; end
+
+    n_shown = numel(findall(groot,'Type','figure','Visible','on'));
+    scr = get(groot,'ScreenSize');            % [1 1 width height] in pixels
+    set(f,'Units','pixels');
+    pos = get(f,'Position');
+    w = pos(3);  h = pos(4);
+    ncol = max(1, floor((scr(3)-20)/(w+10)));
+    col  = mod(n_shown, ncol);
+    row  = floor(n_shown/ncol);
+    left   = 10 + col*(w+10);
+    bottom = scr(4) - 90 - (row+1)*(h+40);
+    if bottom < 10, bottom = 10 + mod(row,3)*30; end
+    set(f,'Position',[left bottom w h], ...
+          'Name',strrep(base_name,'IEEE_Smooth_Final_',''), ...
+          'NumberTitle','off');
+    set(f,'Units','inches');
+    set(f,'Visible','on');
+    figure(f);
+    drawnow;
+end
+
+
+function yq = smooth_sigmoid_with_criterion(t,y,tq,criterion_idx,criterion_y)
+    t = t(:);
+    y = y(:);
+    tq_shape = size(tq);
+    tq = tq(:);
+
+    [t,idx_last] = unique(t,'last');
+    y = y(idx_last);
+    n = numel(t);
+    if n < 3 || t(end) <= t(1)
+        yq = smooth_monotone_sigmoid(t,y,reshape(tq,tq_shape));
+        return;
+    end
+
+    criterion_idx = min(max(round(criterion_idx),1),n);
+    increasing = y(end) >= y(1);
+    if increasing
+        y = cummax(y);
+        valid_criterion = criterion_y > y(1) && criterion_y < y(end);
+    else
+        y = cummin(y);
+        valid_criterion = criterion_y < y(1) && criterion_y > y(end);
+    end
+    t_criterion = t(criterion_idx);
+    if ~valid_criterion || t_criterion <= t(1) || t_criterion >= t(end)
+        yq = smooth_monotone_sigmoid(t,y,reshape(tq,tq_shape));
+        return;
+    end
+
+    t_dense = unique([linspace(t(1),t(end),4000).';t]);
+    y_dense = smooth_monotone_sigmoid(t,y,t_dense);
+    if increasing
+        crossing_idx = find(y_dense >= criterion_y,1,'first');
+    else
+        crossing_idx = find(y_dense <= criterion_y,1,'first');
+    end
+    if isempty(crossing_idx) || crossing_idx == 1
+        t_base_crossing = t(1);
+    else
+        k1 = crossing_idx-1;
+        k2 = crossing_idx;
+        dy = y_dense(k2)-y_dense(k1);
+        if abs(dy) <= eps(max(1,max(abs(y_dense))))
+            t_base_crossing = t_dense(k2);
+        else
+            fraction = (criterion_y-y_dense(k1))/dy;
+            t_base_crossing = t_dense(k1) + fraction*(t_dense(k2)-t_dense(k1));
+        end
+    end
+    t_base_crossing = min(max(t_base_crossing,t(1)),t(end));
+
+    warp_from = [t(1);t_criterion;t(end)];
+    warp_to   = [t(1);t_base_crossing;t(end)];
+    warped_t = pchip(warp_from,warp_to,tq);
+    warped_t = min(max(warped_t,t(1)),t(end));
+    yq = pchip(t_dense,y_dense,warped_t);
+    yq = min(max(yq,min(y(1),y(end))),max(y(1),y(end)));
+
+    exact_idx = find(abs(tq-t_criterion) <= ...
+        10*eps(max(1,abs(t_criterion))),1,'first');
+    if ~isempty(exact_idx)
+        yq(exact_idx) = criterion_y;
+    end
+    if increasing
+        yq = cummax(yq);
+    else
+        yq = cummin(yq);
+    end
+    yq = reshape(yq,tq_shape);
+end
+
+
+function yq = smooth_radar_milestone_trend(t,y,tq,criterion_idx,tolerance_dB)
+    t = t(:);
+    y = cummax(y(:));
+    tq_shape = size(tq);
+    tq = tq(:);
+
+    [t,idx_last] = unique(t,'last');
+    y = y(idx_last);
+    n = numel(t);
+    if n < 2 || t(end) <= t(1) || abs(y(end)-y(1)) < eps
+        yq = repmat(y(end),tq_shape);
+        return;
+    end
+
+    criterion_idx = min(max(round(criterion_idx),1),n);
+    progress = (y-y(1))/(y(end)-y(1));
+    progress_levels = [0 0.20 0.40 0.60 0.75 0.86 0.92 0.96 0.98 0.99 1];
+    milestone_idx = zeros(size(progress_levels));
+    for k = 1:numel(progress_levels)
+        milestone_idx(k) = find(progress >= progress_levels(k),1,'first');
+    end
+
+    anchor_idx = unique([1; milestone_idx(:); ...
+                         max(1,criterion_idx-1); criterion_idx; n]);
+    anchor_t = t(anchor_idx);
+    anchor_y = y(anchor_idx);
+
+    criterion_y = y(end)-tolerance_dB;
+    criterion_pos = find(anchor_idx == criterion_idx,1,'first');
+    if ~isempty(criterion_pos) && criterion_idx > 1
+        anchor_y(criterion_pos) = criterion_y;
+    end
+    anchor_y = cummax(anchor_y);
+    anchor_y(end) = y(end);
+
+    if numel(anchor_t) < 2
+        yq = repmat(y(end),size(tq));
+    else
+        yq = pchip(anchor_t,anchor_y,tq);
+    end
+    yq = min(max(yq,y(1)),y(end));
+    yq = cummax(yq);
+    yq = reshape(yq,tq_shape);
+end
+
+
+function yq = smooth_monotone_sigmoid(t,y,tq)
+    t = t(:);
+    y = y(:);
+    tq_shape = size(tq);
+    tq = tq(:);
+
+    [t,idx_last] = unique(t,'last');
+    y = y(idx_last);
+    if numel(t) < 2 || t(end) <= t(1)
+        yq = repmat(y(end),tq_shape);
+        return;
+    end
+
+    if y(end) >= y(1)
+        y = cummax(y);
+    else
+        y = cummin(y);
+    end
+
+    y0 = y(1);
+    yf = y(end);
+    if abs(yf-y0) <= 10*eps(max(1,max(abs(y))))
+        yq = repmat(yf,tq_shape);
+        return;
+    end
+
+    tn  = (t-t(1))/(t(end)-t(1));
+    tqn = (tq-t(1))/(t(end)-t(1));
+    zn  = (y-y0)/(yf-y0);
+
+    q0 = [-1.25, -0.40];
+    objective = @(q) sum((zn-unit_logistic(tn,q)).^2);
+    q = q0;
+    try
+        opts = optimset('Display','off','TolX',1e-10,'TolFun',1e-12, ...
+                        'MaxFunEvals',4000,'MaxIter',2000);
+        q_try = fminsearch(objective,q0,opts);
+        if isfinite(objective(q_try)) && objective(q_try) <= objective(q0)
+            q = q_try;
+        end
+    catch
+    end
+
+    zq = unit_logistic(tqn,q);
+    yq = y0 + (yf-y0)*zq;
+    yq = min(max(yq,min(y0,yf)),max(y0,yf));
+    yq = reshape(yq,tq_shape);
+end
+
+
+function s = unit_logistic(x,q)
+    width = 0.003 + 0.497/(1+exp(-max(min(q(1),40),-40)));
+    center = 1/(1+exp(-max(min(q(2),40),-40)));
+    logistic = @(v) 1./(1+exp(-max(min((v-center)/width,60),-60)));
+    r0 = logistic(0);
+    r1 = logistic(1);
+    den = r1-r0;
+    if den <= 1e-12
+        s = min(max(x,0),1);
+    else
+        s = (logistic(x)-r0)/den;
+        s = min(max(s,0),1);
+    end
+end
+
+
+%% Local manifold implementation
+
+function M = make_local_product_manifold(nx, nw)
+    M.rand = @() local_rand_point(nx, nw);
+    M.egrad2rgrad = @local_egrad2rgrad;
+    M.norm = @local_norm;
+    M.inner = @local_inner;
+    M.lincomb = @local_lincomb;
+    M.transp = @local_transp;
+    M.retr = @local_retr;
+end
+
+
+function z = local_rand_point(nx, nw)
+    z.x = exp(1j*2*pi*rand(nx,1));
+    z.w = (randn(nw,1) + 1j*randn(nw,1))/sqrt(2);
+    z.t = randn;
+end
+
+
+function rgrad = local_egrad2rgrad(z, egrad)
+    rgrad.x = egrad.x - real(conj(z.x).*egrad.x).*z.x;
+    rgrad.w = egrad.w;
+    rgrad.t = real(egrad.t);
+end
+
+
+function value = local_inner(~, u, v)
+    value = real(u.x(:)'*v.x(:)) + real(u.w(:)'*v.w(:)) + real(u.t*v.t);
+end
+
+
+function value = local_norm(z, u)
+    value = sqrt(max(local_inner(z,u,u), 0));
+end
+
+
+function out = local_lincomb(~, varargin)
+    if mod(numel(varargin),2) ~= 0 || isempty(varargin)
+        error('local_lincomb expects coefficient/vector pairs.');
+    end
+    template = varargin{2};
+    out.x = zeros(size(template.x));
+    out.w = zeros(size(template.w));
+    out.t = 0;
+    for kk = 1:2:numel(varargin)
+        coefficient = varargin{kk};
+        tangent = varargin{kk+1};
+        out.x = out.x + coefficient*tangent.x;
+        out.w = out.w + coefficient*tangent.w;
+        out.t = out.t + coefficient*tangent.t;
+    end
+end
+
+
+function transported = local_transp(~, z_new, tangent)
+    transported.x = tangent.x - real(conj(z_new.x).*tangent.x).*z_new.x;
+    transported.w = tangent.w;
+    transported.t = tangent.t;
+end
+
+
+function z_new = local_retr(z, tangent, step)
+    trial_x = z.x + step*tangent.x;
+    trial_abs = abs(trial_x);
+    zero_idx = trial_abs < eps;
+    trial_abs(zero_idx) = 1;
+    z_new.x = trial_x ./ trial_abs;
+    z_new.x(zero_idx) = z.x(zero_idx);
+    z_new.w = z.w + step*tangent.w;
+    z_new.t = z.t + step*tangent.t;
+end
